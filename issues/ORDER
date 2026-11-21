@@ -8,5 +8,6 @@ wh3bgu issueq: bind a `Locked` to its repository so a change cannot run on anoth
 tqpc32 issueq: a test that a git started under the lock keeps it after its parent is killed
 43xjee issueq: say "main worktree" instead of rr2's "checkout to integrate into" in mainCheckout's errors
 cka7bd issueq accepts an item title of any length, so whole paragraphs became titles
+orref7 issues/ORDER lists ids only; an item's title lives only in its file
 
 ## Needs a decision

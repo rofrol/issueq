@@ -10,3 +10,5 @@ Changes (readers first, then the format):
 3. Once every reader is deployed, each repository's ORDER is rewritten to ids in one commit of its own (`issues: ORDER lists ids only`).
 4. `parse` refuses `ID TITLE` once a scan of all repositories finds none (a condition, not a date).
 Cost: issueq format change with tests, reader changes in four places, one migration commit per repository; a rebuild of each Lean/Odin consumer.
+
+Ordering constraint (added 2026-11-21 from agentdeck's report, its item jtcoem, commit 7bbef81 there): AgentDeck's parser refuses an ORDER line with an id and no title (agentdeck proto/issues.odin:107-109), and a malformed ORDER fails every AgentDeck reader (the sidebar, `ad issue show`, the Supervisor's held turn, the per-prompt queue hint). So agentdeck's jtcoem (read `ID` and `ID TITLE`, title from the item file) must be deployed before any queue that an AgentDeck space shows, agentdeck's own included, gets id-only lines; likewise rr2's 5ilrjl (rr2 folded its side there, commit 315bc9c) and agent-kit's bhmyai. Step 3 (the rewrite) starts only when all of them are installed.

@@ -9,3 +9,5 @@ Settled with the models (round 20261121-220246-982e: sol, hydrogen, fable agree 
 - AgentDeck's `ad todo convert` writes through issueq (or the same check) and is refused like any writer; no mechanical first-sentence split.
 - Existing titles are repaired by agents through `rr2 issue edit` per repository (each repository's own queue), checked mechanically: the new body equals the old first line.
 Open for the owner: N = 100 (hydrogen, fable: sidebar, prompt line, commit subject) or 150 (sol); the counts above are the cost of each.
+
+Added 2026-11-21 at the user's direction: the order of the fix starts with the item file, not ORDER. `issues/ID.md` is the source; its shape is the rule: a short first line (the title), an empty line, then the body. ORDER's `ID TITLE` line only mirrors that first line. So the check is a check of the item file's shape (first line within the limit, and a long single-line file refused as "title missing: the text has no separate title"), applied where the file is written and reported by `check`; ORDER's length follows from it. The 32/48 agent-kit items are exactly files of one long line with no title of their own.

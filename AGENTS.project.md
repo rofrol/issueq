@@ -11,7 +11,7 @@
   children, trailer) is shared with rr2, rr2-view, AgentDeck and the
   owner's hooks: a change to it needs the owner's approval and is made in
   every consumer together.
-- The one dependency is lean-posix (https://github.com/rofrol/lean-posix,
+- The one dependency is lean-posix (https://github.com/lean-utils/lean-posix,
   the owner's own POSIX bindings), pinned by commit in `lakefile.lean`; a
   new pin carries a `pin/<sha12>` tag there (AGENTS.md, Rule 6).
 - Consumers pin this repository by commit; every pinned commit carries a

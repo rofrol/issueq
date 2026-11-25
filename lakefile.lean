@@ -9,7 +9,7 @@ package issueq where
 -- The owner's POSIX bindings (macOS): `flock`, pipes and `posix_spawn`-style
 -- starts of git. Pinned by a commit that carries the tag `pin/c5e642692534`
 -- there, the same commit rr2 pins.
-require «lean-posix» from git "https://github.com/rofrol/lean-posix" @ "c5e64269253493a2676bf7d16e348b6eb8bd6cb8"
+require «lean-posix» from git "https://github.com/lean-utils/lean-posix" @ "c5e64269253493a2676bf7d16e348b6eb8bd6cb8"
 
 -- The library: `Issueq` (the changes and the command line), `Issueq.Format`
 -- (pure) and `Issueq.Git` (git and the lock).

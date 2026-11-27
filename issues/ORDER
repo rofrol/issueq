@@ -1,5 +1,6 @@
 ## Next, in order
 
+tn5bzq issueq: a queue-changing command during a held lock leaves a durable pending intent instead of a silent wait, exits 0 only with its effect, and a missing anchor is an error naming where it finished
 ntp73b Licence: Apache License 2.0, as Lean itself
 
 ## Proposed

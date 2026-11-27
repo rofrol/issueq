@@ -152,10 +152,36 @@ def branchName (ref : String) : String := ((ref.dropPrefix? "refs/heads/").map (
 
 def lockPath (common : System.FilePath) : System.FilePath := common / "rr2-queue.lock"
 
+def holderPath (common : System.FilePath) : System.FilePath := common / "issueq-holder"
+
+/-- Who holds the queue lock now, as the holder wrote it when it took it
+(its `prog`), `unknown` when the file is missing or empty. Only meaningful
+while the lock is held; the lock itself holds no name. -/
+def holderOf (common : System.FilePath) : IO String := do
+  let t ← try IO.FS.readFile (holderPath common) catch _ => pure ""
+  return if t.trimAscii.isEmpty then "unknown" else t.trimAscii.toString
+
+/-- Runs `k` holding the queue lock of `dir`'s repository, not waited for:
+`none`, without running `k`, when another holds it. The holder is recorded
+for `holderOf`. Throws when the lock cannot be had for another reason. -/
+def tryWithLock (prog : String) (dir : System.FilePath) (k : Locked → IO α) : IO (Option α) := do
+  let common ← commonDir dir
+  match ← Posix.lockFile (lockPath common) false with
+  | .error e =>
+    if e == Posix.lockHeld then return none
+    throw (IO.userError s!"cannot lock {lockPath common} (errno {e})")
+  | .ok fd =>
+    try
+      IO.FS.writeFile (holderPath common) prog
+      some <$> k ⟨common, fd⟩
+    finally Posix.unlock fd
+
 /-- Runs `k` holding the queue lock of `dir`'s repository, waited for; says
 on stderr, after `prog: `, that it waits when another holds it: another
 changer of the queue (this tool, rr2), or a git child of one killed under
-the lock, which holds it until it exits (`gitAs`).
+the lock, which holds it until it exits (`gitAs`). The wait ends with the
+lock's release, which is the event; a caller that needs a bound kills the
+process, and what it queued stays durable (`Issueq/Intent.lean`).
 Throws when the lock cannot be had. -/
 def withLock (prog : String) (dir : System.FilePath) (k : Locked → IO α) : IO α := do
   let common ← commonDir dir
@@ -164,11 +190,14 @@ def withLock (prog : String) (dir : System.FilePath) (k : Locked → IO α) : IO
     | .ok fd => pure fd
     | .error e =>
       if e != Posix.lockHeld then throw (IO.userError s!"cannot lock {path} (errno {e})")
-      IO.eprintln s!"{prog}: waiting for the queue lock {path}, which another holds"
+      IO.eprintln s!"{prog}: waiting for the queue lock {path}, which {← holderOf common} holds"
       (← IO.getStderr).flush
       match ← Posix.lockFile path true with
       | .ok fd => pure fd
       | .error e => throw (IO.userError s!"cannot lock {path} (errno {e})")
-  try k ⟨common, fd⟩ finally Posix.unlock fd
+  try
+    IO.FS.writeFile (holderPath common) prog
+    k ⟨common, fd⟩
+  finally Posix.unlock fd
 
 end Issueq

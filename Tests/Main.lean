@@ -236,16 +236,17 @@ def failures : IO (List (String × Bool)) := inTemp fun tmp => do
     ("failure: an unknown command is refused with the usage, naming issueq", c4 == 1 && e4.startsWith "issueq: usage: issueq add ")]
 
 /-- Two writers of one queue: while this process holds the lock and has
-committed an item, a second writer says it waits for the lock, which is the
-positive event awaited before the lock is let go; its commit then comes
-after the first's. -/
+committed an item, a second writer that asked to `--wait` says it waits for
+the lock, which is the positive event awaited before the lock is let go; its
+commit then comes after the first's. -/
 def twoWriters : IO (List (String × Bool)) := inTemp fun tmp => do
   let repo := tmp / "repo"
   queueRepo repo
   IO.FS.writeFile (tmp / "second.md") "Second writer's item\n"
   let (second, first, said, held) ← withLock "tests" repo fun l => do
-    let (_, sha) ← addIn l repo "First writer's item\n" (.bottom "Next, in order") none
-    let c ← startIssueq repo #["add", "--section", "next", (tmp / "second.md").toString]
+    let .ok sha ← addIn l repo "ffffff" "First writer's item\n" (.bottom "Next, in order") none
+      | throw (IO.userError "the first writer's add was rejected")
+    let c ← startIssueq repo #["add", "--wait", "--section", "next", (tmp / "second.md").toString]
     let said ← readUntil c.err "issueq: waiting for the queue lock"
     -- Still under the lock: the second writer has committed nothing.
     return (c, sha, said, (← headOf repo) == sha)
@@ -255,7 +256,7 @@ def twoWriters : IO (List (String × Bool)) := inTemp fun tmp => do
       said.startsWith "issueq: waiting for the queue lock" && held),
     ("lock: the second writer's commit comes after the first's, both items kept in order",
       code == 0 && (← headOf repo "HEAD~1") == first && titles.drop 3 == ["First writer's item", "Second writer's item"]
-        && (out.splitOn " ").length == 2)]
+        && ((out.trimAscii.toString.splitOn "\n").getLast!.splitOn " ").length == 2)]
 
 /-- A holder of the queue lock killed with SIGKILL lets go of it: the kernel
 releases the `flock` with the process. The holder waits on a pipe this test
@@ -278,6 +279,81 @@ def killedHolder : IO (List (String × Bool)) := inTemp fun tmp => do
     held == "held\n" && code == 128 + 9
       && (match during with | .error e => e == Posix.lockHeld | _ => false) && after.isOk)]
 
+/-- How many commits of `repo` carry the trailer of the intent `id`. -/
+def commitsOfIntent (repo : System.FilePath) (id : String) : IO Nat :=
+  return ((← gitOk repo #["log", "--format=%H", "--fixed-strings", s!"--grep={intentTrailer id}"]).splitOn "\n"
+    |>.filter (!·.isEmpty)).length
+
+/-- Intents, each asserted on the command's own exit status. A command
+that finds the lock held leaves a pending intent and returns at once; the
+intent is applied once, after the anchor, by the next command; an anchor
+finished meanwhile is a recorded rejection naming where it finished; an
+intent whose commit exists is not applied again; an intent present when a
+command starts is applied without any other event. -/
+def intents : IO (List (String × Bool)) := inTemp fun tmp => do
+  let repo := tmp / "repo"
+  queueRepo repo
+  let common ← commonDir repo
+  IO.FS.writeFile (tmp / "new.md") "Pending item\n"
+  let start0 ← headOf repo
+  -- A fake holder: another process holds the lock until its stdin ends.
+  let (inR, inW) ← Posix.pipe
+  let holder ← try start repo #["hold-queue", repo.toString] inR finally Posix.close inR
+  discard <| readUntil holder.out "held\n"
+  let (c1, out1, err1) ← issueq repo ["add", "--after", "aaaaaa", (tmp / "new.md").toString]
+  let id := (out1.splitOn " ").headD ""
+  let (c2, out2, _) ← issueq repo ["status", id]
+  let atOnce := c1 == 2 && isIssueId id && out1 == s!"{id} pending behind tests\n" && err1.isEmpty
+    && (← headOf repo) == start0 && c2 == 2 && out2 == s!"{id} pending behind tests\n"
+  Posix.close inW
+  discard <| holder.finish
+  let idle := (← headOf repo) == start0
+  let (c3, _, _) ← issueq repo ["apply"]
+  let (c4, out4, _) ← issueq repo ["status", id]
+  let applied := c3 == 0 && idle && (← headOf repo "HEAD~1") == start0
+    && (← idsOf repo) == [["aaaaaa", id, "bbbbbb", "cccccc"], [], []]
+    && (← commitsOfIntent repo id) == 1
+    && c4 == 0 && (out4.splitOn s!"result: {id} {← headOf repo}").length > 1
+  let head1 ← headOf repo
+  let (c5, _, _) ← issueq repo ["apply"]
+  let once := c5 == 0 && (← headOf repo) == head1
+  -- The anchor is finished while the intent waits behind a holder.
+  IO.FS.writeFile (tmp / "late.md") "Late item\n"
+  let (late, finishedIn) ← withLock "tests" repo fun l => do
+    let c ← startIssueq repo #["add", "--after", "bbbbbb", (tmp / "late.md").toString]
+    let r ← c.finish
+    let .ok (_, sha) ← finishIn l repo "gggggg" "bbbbbb" [] none | throw (IO.userError "finish was rejected")
+    return (r, sha)
+  let (c6, lateOut, _) := late
+  let lateId := (lateOut.splitOn " ").headD ""
+  let (c7, _, _) ← issueq repo ["apply"]
+  let (c8, out8, _) ← issueq repo ["status", lateId]
+  let rejected := c6 == 2 && c7 == 0 && c8 == 1 && (← headOf repo) == finishedIn
+    && (out8.splitOn s!"reason: no item bbbbbb (finished in {finishedIn})").length > 1
+    && (← commitsOfIntent repo lateId) == 0
+  let (c9, _, e9) ← issueq repo ["status", "zzzzzz"]
+  -- A cut-short run: the commit exists, its outcome was never recorded.
+  let replayId := "hhhhhh"
+  let sha ← withLock "tests" repo fun l => do
+    queueIntent common { id := replayId, cmd := "add", after := some "aaaaaa", text := "Replayed item\n" }
+    let .ok sha ← addIn l repo replayId "Replayed item\n" (.after "aaaaaa") none
+      | throw (IO.userError "the add was rejected")
+    return sha
+  let (c10, _, _) ← issueq repo ["apply"]
+  let (c11, out11, _) ← issueq repo ["status", replayId]
+  let replayed := c10 == 0 && c11 == 0 && (← commitsOfIntent repo replayId) == 1 && (← headOf repo) == sha
+    && (out11.splitOn s!"result: {replayId} {sha}").length > 1
+  -- An intent present when a command starts, no notification sent.
+  queueIntent common { id := "iiiiii", cmd := "add", sec := some "Proposed", text := "Startup item\n" }
+  let (c12, _, _) ← issueq repo ["move", "aaaaaa", "--top"]
+  let startup := c12 == 0 && (← idsOf repo).getD 1 [] == ["iiiiii"] && (← commitsOfIntent repo "iiiiii") == 1
+  return [("intent: with the lock held, add returns at once, pending behind its holder, with no commit and a status that says pending", atOnce),
+    ("intent: on release the next command makes exactly one commit, after the anchor, and status reports its sha", applied && once),
+    ("intent: an anchor finished meanwhile is a rejection naming the commit that finished it, with no commit and a non-zero status", rejected),
+    ("intent: status of an unknown intent fails", c9 == 1 && !e9.isEmpty),
+    ("intent: an intent whose commit exists is recorded, not applied a second time", replayed),
+    ("intent: an intent present at a command's start is applied without any notification", startup)]
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["hold-queue", dir] =>
@@ -294,7 +370,7 @@ def main (args : List String) : IO UInt32 := do
     -- 4 s on the owner's M1 (measured 2026-11-15).
     Posix.alarm 300 -- delay: test deadline: the whole suite
     let results := formatChecks ++ (← ownQueue) ++ (← changes) ++ (← moves) ++ (← failures)
-      ++ (← twoWriters) ++ (← killedHolder)
+      ++ (← twoWriters) ++ (← killedHolder) ++ (← intents)
     let mut failed := 0
     for (name, ok) in results do
       IO.println s!"{if ok then "ok  " else "FAIL"} {name}"

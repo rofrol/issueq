@@ -6,10 +6,12 @@ under one lock and committed at once. It was taken out of rr2
 (https://github.com/rofrol/rr2), whose `rr2 issue` has the same contract.
 
 ```
-issueq add [--section next|proposed|needs | --after ID] [--top] [-F MSG] FILE|-
-issueq move ID (--section next|proposed|needs [--top] | --top | --after ID) [-F MSG]
-issueq edit ID [-F MSG] FILE|-
-issueq finish ID [--proposals DIR] [-F MSG]
+issueq add [--section next|proposed|needs | --after ID] [--top] [--wait] [-F MSG] FILE|-
+issueq move ID (--section next|proposed|needs [--top] | --top | --after ID) [--wait] [-F MSG]
+issueq edit ID [--wait] [-F MSG] FILE|-
+issueq finish ID [--proposals DIR] [--wait] [-F MSG]
+issueq status ID
+issueq apply
 ```
 
 `issueq` acts on the main checkout (the repository's main worktree) of the
@@ -18,6 +20,32 @@ the commit, `move` the commit or `ID is already there`, `edit` the commit,
 `finish` the ids of the proposals it added and the commit. `-F MSG` names a
 file whose text becomes the commit message's body. On failure it says why on
 stderr after `issueq: ` and exits 1.
+
+A command exits 0 only when its change was made and printed (a `move` to
+where the item already is changes nothing and says so), 1 when it failed or
+was rejected, 2 when it is still pending (below).
+
+## Intents
+
+Every `add`, `move`, `edit` and `finish` first publishes a durable
+*intent* (the command, its anchor, the text and the message, a new id: the
+new item's id for an `add`) in `issueq/intents/` of the git common dir, then
+takes the lock without waiting and applies it. When another holds the lock
+the command prints `ID pending behind HOLDER` (the name its holder gave when
+it took the lock) and exits 2 at once; the holder applies pending intents at
+its next queue change, and any issueq command applies them at its start
+(`issueq apply` does only that). `--wait` instead waits for the lock's
+release, then applies; a caller that needs a bound kills the command, and
+the intent stays. The queue's commit carries the trailer `Queue-intent: ID`,
+so an intent whose commit exists is never applied twice, whatever crashed.
+
+A change the queue's content forbids is a recorded rejection, never an
+implicit other change: an item that is not there (a vanished `--after`
+anchor included) gives `no item ID (finished in SHA)`, naming the commit that
+finished it when the log has one. The outcome (the command, its anchor, who
+blocked it, the events `received` and `applied`/`rejected`/`failed`, the
+sha or the reason) is kept in `issueq/outcomes/`; `issueq status ID` prints
+it and exits 0 applied, 1 rejected or failed, 2 pending.
 
 ## The contract
 
@@ -43,14 +71,15 @@ hooks; changing any of them is a coordinated change of every one of those.
 - **Commits.** Each change checks that `issues/` has no uncommitted change,
   reads and checks the queue, writes the new files (each by a rename),
   checks them again and commits exactly the paths it changed, by path, with
-  the trailer `Queue-change: rr2`, which marks queue commits for rr2's
-  integration. A failure before the commit puts `issues/` back as `HEAD` has
+  the trailers `Queue-change: rr2`, which marks queue commits for rr2's
+  integration, and `Queue-intent: ID`. A failure before the commit puts `issues/` back as `HEAD` has
   it.
 - **Not atomic across files.** A holder killed while it writes the files may
   leave `issues/` changed but not committed; the next change refuses it
   until the owner restores or commits it.
-- **Ambiguous outcome.** A change may commit and then fail to print; read
-  the log before running an `add` or `finish` again.
+- **Ambiguous outcome.** A change may commit and then fail to print; run
+  `issueq status ID` with the id the command printed (or the log's
+  `Queue-intent` trailer) before running an `add` or `finish` again.
 
 ## rr2's integrations
 
@@ -67,8 +96,9 @@ run's worktree and its refs, never `main` (rr2's `Rr2/Integrate.lean`,
 | Module | What it holds |
 | --- | --- |
 | `Issueq/Format.lean` | the format, purely: `parse`, `render`, `check`, `insert`, `remove`, `locate`, `titleOf`, ids |
-| `Issueq/Git.lean` | git as the queue runs it (`gitAs`, `gitOk`, `mainCheckout`) and the lock (`withLock`, `Locked`) |
-| `Issueq.lean` | the changes (`addIn`, `moveIn`, `editIn`, `finishIn`), each under a `Locked`, and the command line (`cli`) |
+| `Issueq/Git.lean` | git as the queue runs it (`gitAs`, `gitOk`, `mainCheckout`) and the lock (`withLock`, `tryWithLock`, `Locked`) |
+| `Issueq/Intent.lean` | the durable intents and outcomes |
+| `Issueq.lean` | the changes (`addIn`, `moveIn`, `editIn`, `finishIn`: each under a `Locked`, giving a rejection as `Except.error`), their application (`applyPending`) and the command line (`cli`) |
 
 Consumers pin it by commit; each pinned commit carries a tag `pin/<sha12>`.
 

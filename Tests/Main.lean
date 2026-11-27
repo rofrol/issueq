@@ -213,7 +213,7 @@ def failures : IO (List (String × Bool)) := inTemp fun tmp => do
   IO.FS.writeFile (repo / "issues" / "aaaaaa.md") "First item\n\nChanged by hand.\n"
   IO.FS.writeFile (tmp / "new.md") "New item\n"
   let (c1, _, e1) ← issueq repo ["add", (tmp / "new.md").toString]
-  let dirty := c1 == 1 && e1.startsWith "issueq: " && (e1.splitOn "uncommitted changes").length > 1
+  let dirty := c1 == 2 && e1.startsWith "issueq: " && (e1.splitOn "uncommitted changes").length > 1
     && (← headOf repo) == before
   discard <| gitOk repo #["checkout", "-q", "--", "issues"]
   -- A commit that fails after the change wrote and staged its files: git
@@ -225,7 +225,7 @@ def failures : IO (List (String × Bool)) := inTemp fun tmp => do
   let (c2, _, e2) ← issueq repo ["edit", "aaaaaa", (tmp / "edit.md").toString]
   let (c2b, _, _) ← issueq repo ["add", (tmp / "new2.md").toString]
   let status ← gitOk repo #["status", "--porcelain", "--untracked-files=all"]
-  let undone := c2 == 1 && c2b == 1 && (e2.splitOn "git commit").length > 1 && status.trimAscii.isEmpty
+  let undone := c2 == 2 && c2b == 2 && (e2.splitOn "git commit").length > 1 && status.trimAscii.isEmpty
     && (← headOf repo) == before
   discard <| gitOk repo #["config", "commit.gpgsign", "false"]
   let (c3, _, e3) ← issueq repo ["move", "zzzzzz", "--top"]
@@ -347,12 +347,35 @@ def intents : IO (List (String × Bool)) := inTemp fun tmp => do
   queueIntent common { id := "iiiiii", cmd := "add", sec := some "Proposed", text := "Startup item\n" }
   let (c12, _, _) ← issueq repo ["move", "aaaaaa", "--top"]
   let startup := c12 == 0 && (← idsOf repo).getD 1 [] == ["iiiiii"] && (← commitsOfIntent repo "iiiiii") == 1
+  -- A holder that let go hands off what was queued meanwhile, with no
+  -- command of the queue's own: `handoff` applies it exactly once.
+  IO.FS.writeFile (tmp / "held.md") "Queued behind a library holder\n"
+  let before13 ← headOf repo
+  let (c13, out13, _) ← withLock "tests" repo fun _ => do
+    (← startIssueq repo #["add", "--section", "needs", (tmp / "held.md").toString]).finish
+  let heldId := (out13.splitOn " ").headD ""
+  let stranded := c13 == 2 && (← headOf repo) == before13
+  handoff "tests" repo fun l => applyPending l repo
+  let handed := stranded && (← commitsOfIntent repo heldId) == 1 && (← idsOf repo).getD 2 [] == [heldId]
+  -- A dirty `issues/` leaves the command pending, not failed; mended, the
+  -- next command applies it.
+  IO.FS.writeFile (repo / "issues" / "aaaaaa.md") "First item\n\nChanged by hand.\n"
+  IO.FS.writeFile (tmp / "wait.md") "Waits for a clean queue\n"
+  let (c14, out14, e14) ← issueq repo ["add", "--section", "proposed", (tmp / "wait.md").toString]
+  let waitId := (out14.splitOn " ").headD ""
+  discard <| gitOk repo #["checkout", "-q", "--", "issues"]
+  let (c15, _, _) ← issueq repo ["apply"]
+  let (c16, _, _) ← issueq repo ["status", waitId]
+  let mended := c14 == 2 && out14 == s!"{waitId} pending\n" && !e14.isEmpty && c15 == 0 && c16 == 0
+    && (← commitsOfIntent repo waitId) == 1
   return [("intent: with the lock held, add returns at once, pending behind its holder, with no commit and a status that says pending", atOnce),
     ("intent: on release the next command makes exactly one commit, after the anchor, and status reports its sha", applied && once),
     ("intent: an anchor finished meanwhile is a rejection naming the commit that finished it, with no commit and a non-zero status", rejected),
     ("intent: status of an unknown intent fails", c9 == 1 && !e9.isEmpty),
     ("intent: an intent whose commit exists is recorded, not applied a second time", replayed),
-    ("intent: an intent present at a command's start is applied without any notification", startup)]
+    ("intent: an intent present at a command's start is applied without any notification", startup),
+    ("intent: a holder that lets go applies what was queued meanwhile, once, by its handoff", handed),
+    ("intent: a command that cannot be applied for a dirty issues/ is pending, not failed, and is applied once mended", mended)]
 
 def main (args : List String) : IO UInt32 := do
   match args with

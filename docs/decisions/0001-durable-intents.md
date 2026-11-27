@@ -15,7 +15,10 @@ intents itself; otherwise it prints `ID pending behind HOLDER`, exits 2, and
 whoever holds the lock applies pending intents at its next change and at its
 start. The commit carries `Queue-intent: ID`, which makes a replay after a
 crash idempotent; an anchor that is gone is a recorded rejection; the
-outcome is a durable record read by `status ID`. `--wait` waits for the
+outcome is a durable record read by `status ID`. Only the queue's content
+rejects; a failure of the checkout or git leaves the intent pending (exit
+2). A holder calls `handoff` after it lets go, which closes the window in
+which an intent is queued after the holder listed them. `--wait` waits for the
 lock's release; the bound on a wait is the caller's own deadline.
 
 ## Alternatives
@@ -26,6 +29,8 @@ lock's release; the bound on a wait is the caller's own deadline.
 ## Consequences
 The library's `addIn`, `moveIn`, `editIn` and `finishIn` now take the
 intent's id and return `Except String _` for a rejection; rr2 adapts when it
-bumps its pin. The lock holds the holder's name only as a file beside it
-(`issueq-holder`), so a holder that is not this library names no one
-(`unknown`). Reverting this commit restores the blocking commands.
+bumps its pin. A library holder other than `issueq` (rr2) must call
+`applyPending` under its lock and `handoff` after it, or its pending
+intents wait for the next command. The lock holds the holder's name only
+as an advisory file beside it (`issueq-holder`), so a holder that is not this
+library is named wrongly or `unknown`. Reverting this commit restores the blocking commands.

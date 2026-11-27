@@ -63,15 +63,20 @@ def trailer := "Queue-change: rr2"
 /-- The trailer that names the intent a commit applied. -/
 def intentTrailer (intent : String) : String := s!"Queue-intent: {intent}"
 
+/-- The trailer that names the ids of the proposals a finish added, which
+a replay of the finish prints again. -/
+def proposedTrailer := "Queue-proposed"
+
 /-- Commits exactly `paths` (relative to `dir`) as they are in `dir`, with
 `subject`, `body` and the trailers (the intent's among them), leaving
 whatever else is staged alone; checks that the commit changed no other
 path. The commit's id. -/
 def commitPaths (l : Locked) (dir : System.FilePath) (paths : List String) (subject : String) (body : Option String)
-    (intent : String) : IO String := do
+    (intent : String) (proposed : List String := []) : IO String := do
   discard <| l.gitOk dir (#["add", "-A", "--"] ++ paths.toArray)
+  let proposedLine := if proposed.isEmpty then "" else s!"{proposedTrailer}: {" ".intercalate proposed}\n"
   let msg := subject ++ "\n\n" ++ (body.map (·.trimAscii.toString ++ "\n\n")).getD ""
-    ++ trailer ++ "\n" ++ intentTrailer intent ++ "\n"
+    ++ trailer ++ "\n" ++ intentTrailer intent ++ "\n" ++ proposedLine
   let (h, msgPath) ← IO.FS.createTempFile
   try
     h.putStr msg
@@ -92,14 +97,9 @@ abbrev Change := ExceptT String IO
 /-- `no item ID`, naming the commit that finished it when the log of `HEAD`
 has one. -/
 def noItem (l : Locked) (dir : System.FilePath) (id : String) : IO String := do
-  let out ← l.gitOk dir #["log", "--format=%H %s", "--fixed-strings", s!"--grep=issues: finish {id} ", "HEAD"]
-  let sha := (out.splitOn "\n").findSome? fun line =>
-    match line.splitOn " " with
-    | sha :: "issues:" :: "finish" :: i :: _ => if i == id then some sha else none
-    | _ => none
-  return match sha with
-    | some sha => s!"no item {id} (finished in {sha})"
-    | none => s!"no item {id} in issues/ORDER"
+  -- The commit that deleted the item's file.
+  let sha := (← l.gitOk dir #["log", "-1", "--diff-filter=D", "--format=%H", "HEAD", "--", s!"issues/{id}.md"]).trimAscii.toString
+  return if sha.isEmpty then s!"no item {id} in issues/ORDER" else s!"no item {id} (finished in {sha})"
 
 /-- Runs one change of `dir`'s queue: `issues/` checked clean first, and on
 a failure before the commit put back as `HEAD` has it. A rejection comes
@@ -107,21 +107,23 @@ before any write, so it needs no putting back. -/
 def change (l : Locked) (dir : System.FilePath) (k : Change α) : IO (Except String α) := do
   ensureClean l dir
   try k.run catch e =>
-    discard <| l.git dir #["reset", "-q", "--", "issues"]
-    discard <| l.git dir #["checkout", "-q", "HEAD", "--", "issues"]
-    discard <| l.git dir #["clean", "-fq", "--", "issues"]
+    try
+      discard <| l.gitOk dir #["reset", "-q", "--", "issues"]
+      discard <| l.gitOk dir #["checkout", "-q", "HEAD", "--", "issues"]
+      discard <| l.gitOk dir #["clean", "-fq", "--", "issues"]
+    catch e2 => throw (IO.userError s!"{e}; and issues/ could not be put back: {e2}")
     throw e
 
 /-- Writes `o` and the files `texts` (id, text), checks the result, and
 commits them with the files `gone` removed. -/
 def publish (l : Locked) (dir : System.FilePath) (o : Order) (texts : List (String × String)) (gone : List String)
-    (subject : String) (why : Option String) (intent : String) : IO String := do
+    (subject : String) (why : Option String) (intent : String) (proposed : List String := []) : IO String := do
   for (id, text) in texts do
     writeWhole (issuesDir dir / s!"{id}.md") (if text.endsWith "\n" then text else text ++ "\n")
   for id in gone do IO.FS.removeFile (issuesDir dir / s!"{id}.md")
   writeWhole (issuesDir dir / "ORDER") (render o)
   discard <| readChecked dir
-  commitPaths l dir ("issues/ORDER" :: (texts.map (·.1) ++ gone).map (s!"issues/{·}.md")) subject why intent
+  commitPaths l dir ("issues/ORDER" :: (texts.map (·.1) ++ gone).map (s!"issues/{·}.md")) subject why intent proposed
 
 /-! ## The changes, each under the lock -/
 
@@ -191,7 +193,7 @@ def finishIn (l : Locked) (dir : System.FilePath) (intent : String) (id : String
     o ← liftExcept (insert o { id := pid, title := t } (.bottom "Proposed"))
     added := added ++ [(pid, text)]
   let also := if added.isEmpty then "" else s!", proposing {", ".intercalate (added.map (·.1))}"
-  let sha ← publish l dir o added [id] s!"issues: finish {id} {title}{also}" why intent
+  let sha ← publish l dir o added [id] s!"issues: finish {id} {title}{also}" why intent (added.map (·.1))
   return (added.map (·.1), sha)
 
 /-- The item texts in the directory `dir`, one per file, by file name;
@@ -276,15 +278,13 @@ def committedFor (l : Locked) (dir : System.FilePath) (id : String) : IO (Option
   return none
 
 /-- What the command printed, rebuilt from its commit (`committedFor`): the
-commit's subject names a finish's proposals. -/
+commit's trailer names a finish's proposals. -/
 def replayOut (l : Locked) (dir : System.FilePath) (i : Intent) (sha : String) : IO String := do
   match i.cmd with
   | "add" => return s!"{i.id} {sha}"
   | "finish" =>
-    let subject := (← l.gitOk dir #["log", "-1", "--format=%s", sha]).trimAscii.toString
-    match subject.splitOn ", proposing " with
-    | [_, added] => return " ".intercalate (added.splitOn ", " ++ [sha])
-    | _ => return sha
+    let added := (← l.gitOk dir #["log", "-1", s!"--format=%(trailers:key={proposedTrailer},valueonly)", sha]).trimAscii.toString
+    return " ".intercalate ((added.splitOn " ").filter (!·.isEmpty) ++ [sha])
   | _ => return sha
 
 /-- Makes the change `i` says, under the lock: what the command prints, or
@@ -319,23 +319,39 @@ def settle (l : Locked) (dir : System.FilePath) (i : Intent) : IO Unit := do
   if let some sha ← committedFor l dir i.id then
     return ← recordOutcome l.common
       { base with events := [received, "applied (found by its trailer)"], out := ← replayOut l dir i sha }
-  -- A failure that is not the queue's content (a dirty `issues/`, git
-  -- failing) is recorded too, as a failure: the command told its caller it
-  -- failed, so it must not be applied later by whoever holds the lock next.
-  -- Its change was put back (`change`); a kill leaves no record, and the
-  -- intent is replayed.
-  match ← (runIntent l dir i).toBaseIO with
-  | .ok (.ok out) => recordOutcome l.common { base with events := [received, "applied"], out }
-  | .ok (.error why) => recordOutcome l.common { base with events := [received, "rejected"], rejected := some why }
-  | .error e => recordOutcome l.common { base with events := [received, "failed"], rejected := some s!"{e}" }
+  -- Only the queue's content rejects. A failure of the checkout or of git
+  -- (a dirty `issues/`, a stale index lock) throws and leaves the intent
+  -- pending, to be applied once it is mended; so does a commit that was made
+  -- and then not confirmed, which the next application finds by its trailer.
+  match ← runIntent l dir i with
+  | .ok out => recordOutcome l.common { base with events := [received, "applied"], out }
+  | .error why => recordOutcome l.common { base with events := [received, "rejected"], rejected := some why }
 
 /-- Applies every pending intent, oldest first, under the lock: what the
 holder of the lock does at each queue change and at its start, and what
-the next command does if the holder did not. -/
+the next command does if the holder did not. A failure stops it, the rest
+staying pending. -/
 def applyPending (l : Locked) (dir : System.FilePath) : IO Unit := do
   for i in ← pendingIntents l.common do settle l dir i
 
+/-- What a holder does when it is done, after it let go of the lock: an
+intent queued while it held the lock, or after it listed them, must not wait
+for an unrelated command. While intents are pending it takes the lock
+without waiting and applies them; when it cannot, the holder it met took the
+lock after those intents were published, so it applies them (the loop is
+bounded, a drain that keeps finding new intents is left to the next
+command). A holder that is not this library calls this too. -/
+def handoff (prog : String) (dir : System.FilePath) (drain : Locked → IO Unit) : IO Unit := do
+  let common ← commonDir dir
+  for _ in [0:100] do
+    if (← pendingIntents common).isEmpty then return
+    if (← tryWithLock prog dir drain).isNone then return
+
 /-! ## The command line -/
+
+/-- `ID pending`, behind `holder` when it is known. -/
+def pendingLine (id holder : String) : String :=
+  if holder.isEmpty then s!"{id} pending" else s!"{id} pending behind {holder}"
 
 /-- What `status` says of an outcome, and its exit code: 0 applied, 1
 rejected. -/
@@ -352,36 +368,45 @@ def describe (o : Outcome) : String × UInt32 :=
 lock free, at once, under it; else it stays pending behind the lock's
 holder, which applies it at its next queue change, and this command says so
 (`ID pending behind HOLDER`, exit 2) unless `wait`, which waits for the
-lock's release and then applies it. Exit 0 only when the change was made
-and printed, 1 when it was rejected. -/
+lock's release and then applies it. What it reports is what the durable
+record says once it has tried: exit 0 only when the change was made and
+printed, 1 when it was rejected, 2 while it is pending, which includes an
+intent that could not be applied for a failure of the checkout or of git
+(its message on stderr). -/
 def submit (prog : String) (dir : System.FilePath) (before : Locked → System.FilePath → IO Unit)
     (wait : Bool) (draft : Intent) : IO UInt32 := do
   let common ← commonDir dir
-  let id ← freshId ((← itemFiles dir).map (·.1) ++ (← usedIntentIds common))
+  let id ← claimId common ((← itemFiles dir).map (·.1)) (do pure (idFrom (← IO.getRandomBytes 6)))
   let i := { draft with id }
   let drain := fun l => do before l dir; applyPending l dir
-  let applied ← match ← tryWithLock prog dir fun l => do queueIntent common i; drain l with
-    | some _ => pure true
+  queueIntent common i
+  let told ← IO.mkRef false
+  let tell := fun holder => do
+    IO.println (pendingLine id holder)
+    (← IO.getStdout).flush
+    told.set true
+  let ran ← (do
+    match ← tryWithLock prog dir drain with
+    | some _ => pure ()
     | none =>
-      let queued := { i with behind := ← holderOf common }
-      queueIntent common queued
+      let holder ← holderOf common
+      -- The holder's name goes into the record, unless it was applied meanwhile.
+      if (← pendingIntent common id).isSome then queueIntent common { i with behind := holder }
       -- The holder may have let go before the intent was there to see.
-      match ← tryWithLock prog dir drain with
-      | some _ => pure true
-      | none =>
-        IO.println s!"{id} pending behind {queued.behind}"
-        (← IO.getStdout).flush
-        if wait then withLock prog dir drain; pure true else pure false
-  -- An intent queued while this command held the lock is applied before
-  -- the lock is let go for good: whoever holds it now applies it, else we.
-  unless (← pendingIntents common).isEmpty do
-    try discard <| tryWithLock prog dir drain
-    catch e => IO.eprintln s!"{prog}: other pending intents are not applied: {e}"
-  unless applied do return 2
-  let some o ← outcomeOf common id | throw (IO.userError s!"intent {id} has no outcome")
-  match o.rejected with
-  | some why => IO.eprintln s!"{prog}: {why}"; return 1
-  | none => IO.println o.out; return 0
+      if (← tryWithLock prog dir drain).isNone then
+        tell holder
+        if wait then withLock prog dir drain).toBaseIO
+  if let .error e := ran then IO.eprintln s!"{prog}: {e}"
+  try handoff prog dir drain
+  catch e => IO.eprintln s!"{prog}: other pending intents are not applied: {e}"
+  match ← outcomeOf common id with
+  | some o => match o.rejected with
+    | some why => IO.eprintln s!"{prog}: {why}"; return 1
+    | none => IO.println o.out; return 0
+  | none =>
+    unless ← told.get do
+      IO.println (pendingLine id (((← pendingIntent common id).map (·.behind)).getD ""))
+    return 2
 
 /-- The command `cmd` (`issueq`, `rr2 issue`), on the main checkout of the
 current directory's repository: prints what it did; the exit code (0 only
@@ -416,7 +441,9 @@ def cli (prog cmd : String) (before : Locked → System.FilePath → IO Unit) (a
         | none => pure []
       submit prog dir before o.wait { draft with item := id, proposals }
     | "apply", [] =>
-      withLock prog dir fun l => do before l dir; applyPending l dir
+      let drain := fun l => do before l dir; applyPending l dir
+      withLock prog dir drain
+      handoff prog dir drain
       return 0
     | "status", [id] =>
       checkId id
@@ -426,8 +453,14 @@ def cli (prog cmd : String) (before : Locked → System.FilePath → IO Unit) (a
         IO.println text
         return code
       if let some i ← pendingIntent common id then
-        IO.println s!"{id} pending behind {if i.behind.isEmpty then "nothing" else i.behind}"
+        IO.println (pendingLine id i.behind)
         return 2
+      -- Settled between the two looks: the holder records the outcome, then
+      -- drops the intent.
+      if let some o ← outcomeOf common id then
+        let (text, code) := describe o
+        IO.println text
+        return code
       throw (IO.userError s!"no intent {id}")
     | _, _ => throw (IO.userError (usage cmd))
   catch e =>

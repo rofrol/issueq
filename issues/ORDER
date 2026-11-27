@@ -1,6 +1,5 @@
 ## Next, in order
 
-tn5bzq issueq: a queue-changing command during a held lock leaves a durable pending intent instead of a silent wait, exits 0 only with its effect, and a missing anchor is an error naming where it finished
 ntp73b Licence: Apache License 2.0, as Lean itself
 
 ## Proposed
@@ -12,5 +11,6 @@ tqpc32 issueq: a test that a git started under the lock keeps it after its paren
 43xjee issueq: say "main worktree" instead of rr2's "checkout to integrate into" in mainCheckout's errors
 cka7bd issueq accepts an item title of any length, so whole paragraphs became titles
 orref7 issues/ORDER lists ids only; an item's title lives only in its file
+4sgsxb issueq: a `move` to where the item already is exits 0 with no commit, against the rule that exit 0 means a commit exists
 
 ## Needs a decision

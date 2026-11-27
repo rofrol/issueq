@@ -34,7 +34,12 @@ takes the lock without waiting and applies it. When another holds the lock
 the command prints `ID pending behind HOLDER` (the name its holder gave when
 it took the lock) and exits 2 at once; the holder applies pending intents at
 its next queue change, and any issueq command applies them at its start
-(`issueq apply` does only that). `--wait` instead waits for the lock's
+(`issueq apply` does only that); a holder that is not this library calls
+`handoff` after it lets go of the lock, so an intent queued meanwhile does
+not wait for an unrelated command. The holder's name is advisory (a file
+beside the lock). Only the queue's content rejects; a failure of the
+checkout or of git (a dirty `issues/`) leaves the intent pending, with the
+message on stderr and exit 2. `--wait` instead waits for the lock's
 release, then applies; a caller that needs a bound kills the command, and
 the intent stays. The queue's commit carries the trailer `Queue-intent: ID`,
 so an intent whose commit exists is never applied twice, whatever crashed.
@@ -43,9 +48,9 @@ A change the queue's content forbids is a recorded rejection, never an
 implicit other change: an item that is not there (a vanished `--after`
 anchor included) gives `no item ID (finished in SHA)`, naming the commit that
 finished it when the log has one. The outcome (the command, its anchor, who
-blocked it, the events `received` and `applied`/`rejected`/`failed`, the
+blocked it, the events `received` and `applied` or `rejected`, the
 sha or the reason) is kept in `issueq/outcomes/`; `issueq status ID` prints
-it and exits 0 applied, 1 rejected or failed, 2 pending.
+it and exits 0 applied, 1 rejected, 2 pending.
 
 ## The contract
 
@@ -97,8 +102,8 @@ run's worktree and its refs, never `main` (rr2's `Rr2/Integrate.lean`,
 | --- | --- |
 | `Issueq/Format.lean` | the format, purely: `parse`, `render`, `check`, `insert`, `remove`, `locate`, `titleOf`, ids |
 | `Issueq/Git.lean` | git as the queue runs it (`gitAs`, `gitOk`, `mainCheckout`) and the lock (`withLock`, `tryWithLock`, `Locked`) |
-| `Issueq/Intent.lean` | the durable intents and outcomes |
-| `Issueq.lean` | the changes (`addIn`, `moveIn`, `editIn`, `finishIn`: each under a `Locked`, giving a rejection as `Except.error`), their application (`applyPending`) and the command line (`cli`) |
+| `Issueq/Intent.lean` | the durable intents and outcomes, and the claim of a new id |
+| `Issueq.lean` | the changes (`addIn`, `moveIn`, `editIn`, `finishIn`: each under a `Locked`, giving a rejection as `Except.error`), their application (`applyPending`, `handoff`) and the command line (`cli`) |
 
 Consumers pin it by commit; each pinned commit carries a tag `pin/<sha12>`.
 

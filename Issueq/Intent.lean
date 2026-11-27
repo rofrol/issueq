@@ -76,20 +76,33 @@ def queueIntent (common : System.FilePath) (i : Intent) : IO Unit := do
   IO.FS.createDirAll (intentsDir common)
   writeWhole (intentsDir common / s!"{i.id}.json") (toJson i).compress
 
+/-- The intent at `path`, with its modification time; none when it is gone
+(another holder applied it and dropped it while we looked). A file that
+does not parse (a write cut short, another version's) is set aside as
+`ID.json.unreadable` for the owner, so it blocks no other intent. -/
+def readIntent (path : System.FilePath) : IO (Option (IO.FS.SystemTime × Intent)) := do
+  let r ← (do pure ((← path.metadata).modified, ← readJson path)).toBaseIO
+  match r with
+  | .ok v => return some v
+  | .error e =>
+    if !(← path.pathExists) then return none
+    IO.eprintln s!"issueq: {path} is not readable ({e}); set aside as {path}.unreadable"
+    IO.FS.rename path (path.toString ++ ".unreadable")
+    return none
+
 /-- The intents not yet applied, in the order they were queued (the files'
 modification times, then their ids). -/
 def pendingIntents (common : System.FilePath) : IO (List Intent) := do
   let mut found : List (IO.FS.SystemTime × String × Intent) := []
   for id in (← jsonIds (intentsDir common)) do
-    let path := intentsDir common / s!"{id}.json"
-    found := (((← path.metadata).modified, id, ← readJson path)) :: found
+    if let some (t, i) ← readIntent (intentsDir common / s!"{id}.json") then
+      found := (t, id, i) :: found
   let sorted := found.toArray.qsort fun (t, a, _) (u, b, _) =>
     t.sec < u.sec || (t.sec == u.sec && (t.nsec < u.nsec || (t.nsec == u.nsec && a < b)))
   return sorted.toList.map (·.2.2)
 
-def pendingIntent (common : System.FilePath) (id : String) : IO (Option Intent) := do
-  let path := intentsDir common / s!"{id}.json"
-  if ← path.pathExists then some <$> readJson path else pure none
+def pendingIntent (common : System.FilePath) (id : String) : IO (Option Intent) :=
+  return (← readIntent (intentsDir common / s!"{id}.json")).map (·.2)
 
 def outcomeOf (common : System.FilePath) (id : String) : IO (Option Outcome) := do
   let path := outcomesDir common / s!"{id}.json"
@@ -106,8 +119,18 @@ def recordOutcome (common : System.FilePath) (o : Outcome) : IO Unit := do
   writeWhole (outcomesDir common / s!"{o.intent}.json") (toJson o).compress
   dropIntent common o.intent
 
-/-- Every intent id in use, pending or settled. -/
-def usedIntentIds (common : System.FilePath) : IO (List String) :=
-  return (← jsonIds (intentsDir common)) ++ (← jsonIds (outcomesDir common))
+/-- A new id, claimed for good by creating its directory in `issueq/ids/`,
+which fails when another command has it: two commands never share an id,
+which also names an intent's files. `taken` are the ids the queue has. -/
+def claimId (common : System.FilePath) (taken : List String) (fresh : IO String) : IO String := do
+  IO.FS.createDirAll (common / "issueq" / "ids")
+  for _ in [0:100] do
+    let id ← fresh
+    if taken.contains id then continue
+    try
+      IO.FS.createDir (common / "issueq" / "ids" / id)
+      return id
+    catch _ => continue
+  throw (IO.userError "no free issue id after 100 tries")
 
 end Issueq

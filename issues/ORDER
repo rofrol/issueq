@@ -1,6 +1,5 @@
 ## Next, in order
 
-jwehc2 issueq: `decide ID` answers a question item in ONE atomic command that keeps its id, and `where ID` resolves a live or gone id
 ntp73b Licence: Apache License 2.0, as Lean itself
 
 ## Proposed

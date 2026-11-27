@@ -125,4 +125,130 @@ def idFrom (bytes : ByteArray) : String :=
   let alphabet := "abcdefghijklmnopqrstuvwxyz234567".toList
   String.ofList (bytes.toList.map fun b => alphabet[b.toNat % 32]!)
 
+/-! ## An item's text: the question pair and the Decided lines (Rule 5)
+
+An item's file is its title, an empty line, then optionally the pair
+`Question: ...?` / `Options: a | b ...` (a question item), then the
+`Decided by ...` lines of earlier answers, newest first, then (after an
+empty line) the body. -/
+
+/-- An item's text taken apart: the title, the pair's two lines (none when
+the item has no `Question:` line first), the Decided lines, the body. -/
+structure Parts where
+  title : String
+  pair : Option (String × String) := none
+  decided : List String := []
+  body : String := ""
+  deriving BEq, Repr
+
+def Parts.question (p : Parts) : Option String :=
+  p.pair.bind fun (q, _) => (q.dropPrefix? "Question: ").map (·.toString)
+
+/-- The entries of the pair's `Options:` line. -/
+def Parts.options (p : Parts) : List String :=
+  match p.pair.bind fun (_, o) => (o.dropPrefix? "Options: ").map (·.toString) with
+  | some o => (o.splitOn " | ").map (·.trimAscii.toString)
+  | none => []
+
+def decidedPrefix := "Decided by "
+
+def splitParts (text : String) : Parts := Id.run do
+  let lines := text.splitOn "\n"
+  let title := lines.headD ""
+  let mut rest := (lines.drop 1).dropWhile (·.isEmpty)
+  let mut pair := none
+  if let (q :: o :: more) := rest then
+    if q.startsWith "Question: " && o.startsWith "Options: " then
+      pair := some (q, o)
+      rest := more
+  let decided := rest.takeWhile (·.startsWith decidedPrefix)
+  rest := (rest.drop decided.length).dropWhile (·.isEmpty)
+  return { title, pair, decided, body := "\n".intercalate rest |>.trimAsciiEnd.toString }
+
+/-- The text of `p`, as `splitParts` reads it. -/
+def Parts.render (p : Parts) : String :=
+  let head := (p.pair.map fun (q, o) => [q, o]).getD [] ++ p.decided
+  let body := if p.body.isEmpty then "" else p.body ++ "\n"
+  p.title ++ "\n" ++ (if head.isEmpty && body.isEmpty then "" else "\n")
+    ++ String.join (head.map (· ++ "\n")) ++ (if head.isEmpty || body.isEmpty then "" else "\n") ++ body
+
+/-- Rule 5's line for an answer. -/
+def decidedLine (who date : String) (round : Option String) (choice notChosen : String) : String :=
+  let r := (round.map fun r => s!" (round {r})").getD ""
+  s!"{decidedPrefix}{who} {date}{r}: {choice}. Not chosen: {notChosen}."
+
+/-- The line with its date taken out, to tell the same answer given on
+another day: `Decided by WHO` and what follows the date. -/
+def decidedWithoutDate (line : String) : String :=
+  match (line.drop decidedPrefix.length).toString.splitOn " " with
+  | who :: _date :: more => s!"{who} {" ".intercalate more}"
+  | _ => line
+
+/-- A line in `decidedLine`'s form: `Decided by WORD YYYY-MM-DD[ (round WORD)]:
+CHOICE. Not chosen: OTHERS.`. -/
+def isDecidedLine (l : String) : Bool :=
+  match l.dropPrefix? decidedPrefix with
+  | none => false
+  | some rest =>
+    let ws := (rest.toString.splitOn " ")
+    let date := ((ws.getD 1 "").dropSuffix? ":").map (·.toString) |>.getD (ws.getD 1 "")
+    let dateOk := date.length == 10 && (date.toList.zipIdx.all fun (c, i) =>
+      if i == 4 || i == 7 then c == '-' else c.isDigit)
+    let afterDate := (rest.toString.splitOn ": ").drop 1
+    let who := ws.getD 0 ""
+    !who.isEmpty && dateOk && l.endsWith "." && !afterDate.isEmpty
+      && (l.splitOn " Not chosen: ").length == 2
+
+/-- What is wrong with the item text `text` in the section `sec`, by Rule 5:
+an item in "Needs a decision" carries the pair (a question ending in `?`,
+at least two options); one in "Next, in order" carries none; one in
+"Proposed" may carry it; a Decided line is `Decided by WHO DATE ...: CHOICE.
+Not chosen: ....`, which stands right below the pair or the title, and no
+`Question:`/`Options:` line stands alone. This is the one rule set of the
+item texts; `decide` and a linter use it alike. -/
+def lintItem (sec : String) (text : String) : List String := Id.run do
+  let p := splitParts text
+  let mut bad : List String := []
+  if titleOf text |>.isNone then bad := bad ++ ["the title is empty"]
+  match p.pair with
+  | some _ =>
+    if sec == "Next, in order" then bad := bad ++ ["an item in Next, in order carries no Question:/Options: pair"]
+    unless (p.question.getD "").endsWith "?" do bad := bad ++ ["the Question: line does not end with ?"]
+    if p.options.length < 2 || p.options.any (·.isEmpty) then
+      bad := bad ++ ["the Options: line has fewer than two options"]
+  | none =>
+    if sec == "Needs a decision" then bad := bad ++ ["an item in Needs a decision must carry the Question:/Options: pair"]
+  for l in p.decided do
+    unless isDecidedLine l do bad := bad ++ [s!"not a Decided line (Decided by WHO DATE ...: CHOICE. Not chosen: ....): {l}"]
+  -- Outside the head, a stray pair is a malformed item.
+  for l in (p.body.splitOn "\n") do
+    if l.startsWith "Question:" || l.startsWith "Options:" then
+      bad := bad ++ [s!"`{l.take 30}` is not where Rule 5 puts it (right below the title, above the Decided lines)"]
+  return bad
+
+/-- The UTC date `YYYY-MM-DD` of a Unix time (days from civil, Hinnant). -/
+def dateOf (epoch : Nat) : String :=
+  let z := epoch / 86400 + 719468
+  let era := z / 146097
+  let doe := z - era * 146097
+  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp := (5 * doy + 2) / 153
+  let d := doy - (153 * mp + 2) / 5 + 1
+  let m := if mp < 10 then mp + 3 else mp - 9
+  let y := yoe + era * 400 + (if m ≤ 2 then 1 else 0)
+  let two (n : Nat) := if n < 10 then s!"0{n}" else s!"{n}"
+  s!"{y}-{two m}-{two d}"
+
+/-- The answer `choice` (the number of an option, from 1, or its text) among
+`options`: the option's text and the others. -/
+def resolveChoice (options : List String) (choice : String) : Except String (String × List String) :=
+  let pick (i : Nat) := (options[i]!, options.eraseIdx i)
+  -- An option's own text wins over a number: `Options: 2 | 1` has a `2`.
+  match options.findIdx? (· == choice.trimAscii.toString), choice.toNat? with
+  | some i, _ => .ok (pick i)
+  | none, some n => if 1 ≤ n && n ≤ options.length then .ok (pick (n - 1))
+      else .error s!"--choice {n} is not one of the {options.length} options"
+  | none, none => .error s!"--choice {choice} is none of the options: {" | ".intercalate options}"
+
 end Issueq

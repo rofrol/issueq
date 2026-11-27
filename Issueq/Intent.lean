@@ -19,6 +19,20 @@ namespace Issueq
 
 open Lean
 
+/-- What a `decide` says (`Issueq.decideIn`); `date` is the day the command
+was given, fixed in the intent so that a replay writes the same line. -/
+structure DecideArgs where
+  by_ : String
+  round : Option String := none
+  choice : String
+  dest : String
+  top : Bool := false
+  question : Option String := none
+  notChosen : Option String := none
+  refsOk : Bool := false
+  date : String
+  deriving ToJson, FromJson
+
 /-- A queue-changing command waiting to be applied. `id` is the intent's
 and, for `add`, the new item's. `behind` is who held the queue lock when
 the intent was queued, empty when it was not held. -/
@@ -32,6 +46,7 @@ structure Intent where
   text : String := ""
   proposals : List String := []
   why : Option String := none
+  decide : Option DecideArgs := none
   behind : String := ""
   deriving ToJson, FromJson
 

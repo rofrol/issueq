@@ -72,11 +72,12 @@ def proposedTrailer := "Queue-proposed"
 whatever else is staged alone; checks that the commit changed no other
 path. The commit's id. -/
 def commitPaths (l : Locked) (dir : System.FilePath) (paths : List String) (subject : String) (body : Option String)
-    (intent : String) (proposed : List String := []) : IO String := do
+    (intent : String) (proposed : List String := []) (extra : List String := []) : IO String := do
   discard <| l.gitOk dir (#["add", "-A", "--"] ++ paths.toArray)
   let proposedLine := if proposed.isEmpty then "" else s!"{proposedTrailer}: {" ".intercalate proposed}\n"
   let msg := subject ++ "\n\n" ++ (body.map (·.trimAscii.toString ++ "\n\n")).getD ""
     ++ trailer ++ "\n" ++ intentTrailer intent ++ "\n" ++ proposedLine
+    ++ String.join (extra.map (· ++ "\n"))
   let (h, msgPath) ← IO.FS.createTempFile
   try
     h.putStr msg
@@ -117,13 +118,13 @@ def change (l : Locked) (dir : System.FilePath) (k : Change α) : IO (Except Str
 /-- Writes `o` and the files `texts` (id, text), checks the result, and
 commits them with the files `gone` removed. -/
 def publish (l : Locked) (dir : System.FilePath) (o : Order) (texts : List (String × String)) (gone : List String)
-    (subject : String) (why : Option String) (intent : String) (proposed : List String := []) : IO String := do
+    (subject : String) (why : Option String) (intent : String) (proposed : List String := []) (extra : List String := []) : IO String := do
   for (id, text) in texts do
     writeWhole (issuesDir dir / s!"{id}.md") (if text.endsWith "\n" then text else text ++ "\n")
   for id in gone do IO.FS.removeFile (issuesDir dir / s!"{id}.md")
   writeWhole (issuesDir dir / "ORDER") (render o)
   discard <| readChecked dir
-  commitPaths l dir ("issues/ORDER" :: (texts.map (·.1) ++ gone).map (s!"issues/{·}.md")) subject why intent proposed
+  commitPaths l dir ("issues/ORDER" :: (texts.map (·.1) ++ gone).map (s!"issues/{·}.md")) subject why intent proposed extra
 
 /-! ## The changes, each under the lock -/
 
@@ -196,6 +197,150 @@ def finishIn (l : Locked) (dir : System.FilePath) (intent : String) (id : String
   let sha ← publish l dir o added [id] s!"issues: finish {id} {title}{also}" why intent (added.map (·.1))
   return (added.map (·.1), sha)
 
+/-- The newest commit touching `issues/ID.md` that decided `id` (its
+trailer `Rr2-decided: ID by WHO`): not merely the last commit of the file,
+which a later `edit` may be. -/
+def decisionCommit (l : Locked) (dir : System.FilePath) (id : String) : IO (Option String) := do
+  let out ← l.gitOk dir #["log", "--format=%H", "--", s!"issues/{id}.md"]
+  for sha in out.splitOn "\n" |>.filter (!·.isEmpty) do
+    let t ← l.gitOk dir #["log", "-1", "--format=%(trailers:key=Rr2-decided,valueonly)", sha]
+    if (t.trimAscii.toString.splitOn "\n").any (·.trimAscii.toString.startsWith s!"{id} by ") then return some sha
+  return none
+
+/-- Whether `line` is the answer `a` gives to the question that the file
+`issues/ID.md` had before the decision commit `sha` (which holds the options
+a numeric choice names), apart from the day. -/
+def sameAnswer (l : Locked) (dir : System.FilePath) (id sha : String) (a : DecideArgs) (line : String) : IO Bool := do
+  let (c, old, _) ← l.git dir #["show", s!"{sha}^:issues/{id}.md"]
+  if c != 0 then return false
+  match resolveChoice (splitParts old).options a.choice with
+  | .ok (ch, others) =>
+    return decidedWithoutDate line == decidedWithoutDate (decidedLine a.by_ a.date a.round ch (a.notChosen.getD (" | ".intercalate others)))
+  | .error _ => return false
+
+/-- The sections `decide --to` names, and `drop` (the item is removed). -/
+def decideTarget : String → Option (Option String)
+  | "next" => some (some "Next, in order")
+  | "proposed" => some (some "Proposed")
+  | "needs" => some (some "Needs a decision")
+  | "drop" => some none
+  | _ => none
+
+/-- Answers the question of the item `id`, which is in "Needs a decision",
+in one commit: the pair is replaced by the Decided line (`decidedLine`, the
+earlier ones kept below it, newest first), the item's text is revised by
+`body` (a whole item text without a pair or Decided line; with a further
+question's pair for `--to needs`), and the item goes to the section `a.to`
+names, or, for `drop`, is removed with its file. The item keeps its id and
+its file's history. The new text is checked with `lintItem`, as is the old.
+Already answered the same way and in the target section: no commit. A
+failure leaves `issues/` as `HEAD` has it. -/
+def decideIn (l : Locked) (dir : System.FilePath) (intent : String) (id : String) (a : DecideArgs)
+    (body : Option String) (why : Option String) : IO (Except String Moved) := change l dir do
+  let some target := decideTarget a.dest | throw s!"--to {a.dest}: next, proposed, needs or drop"
+  let o ← readChecked dir
+  let some (k, j) := locate o id | do
+    -- A drop already made, with this answer, is the answer to its repeat.
+    if target.isNone then
+      if let some sha ← decisionCommit l dir id then
+        let dropped := (← l.gitOk dir #["log", "-1", "--format=%(trailers:key=Rr2-dropped,valueonly)", sha]).trimAscii.toString == id
+        let body ← l.gitOk dir #["log", "-1", "--format=%b", sha]
+        if dropped then
+          if let some line := body.splitOn "\n" |>.find? (·.startsWith decidedPrefix) then
+            if ← sameAnswer l dir id sha a line then return .alreadyThere
+            throw s!"already decided: {line}, commit {sha}"
+    throw (← noItem l dir id)
+  let sec := o[k]!.name
+  let text ← IO.FS.readFile (issuesDir dir / s!"{id}.md")
+  let p := splitParts text
+  if let some line := p.decided.head? then
+    if let some sha ← decisionCommit l dir id then
+      let before ← l.gitOk dir #["show", s!"{sha}^:issues/{id}.md"]
+      let moved := sec != "Needs a decision" || (splitParts before).pair != p.pair
+      if moved && (← sameAnswer l dir id sha a line) then
+        if target == some sec then return .alreadyThere
+        throw s!"already decided: {line}, commit {sha}"
+      if sec != "Needs a decision" && p.pair.isNone then throw s!"already decided: {line}, commit {sha}"
+  if sec != "Needs a decision" then throw s!"{id} is in {sec}, not in Needs a decision"
+  let bad := lintItem sec text
+  unless bad.isEmpty do throw s!"{id} is not a valid question item: {"; ".intercalate bad}"
+  let q := p.question.getD ""
+  if let some expect := a.question then
+    unless expect == q do throw s!"stale question: {id} now asks `{q}`, not `{expect}`"
+  let (choice, others) ← liftExcept (resolveChoice p.options a.choice)
+  let notChosen := a.notChosen.getD (" | ".intercalate others)
+  for v in [a.by_, a.date] ++ a.round.toList do
+    if v.isEmpty || v.any (fun c => c ≤ ' ' || c == '\x7f') then throw s!"`{v}` is not one word"
+  if notChosen.trimAscii.isEmpty || notChosen.any (fun c => c < ' ' || c == '\x7f') then
+    throw "--not-chosen is one non-empty line"
+  let line := decidedLine a.by_ a.date a.round choice notChosen
+  let np ← match body with
+    | none =>
+      if target == some "Needs a decision" then throw "--to needs asks a further question: give FILE with its pair"
+      pure { p with pair := none, decided := line :: p.decided }
+    | some t =>
+      if target.isNone then throw "a drop takes no FILE: the item is removed"
+      let n := splitParts t
+      if target == some "Needs a decision" then
+        unless n.pair.isSome do throw "FILE must carry the further question's Question:/Options: pair right below its title"
+      else if n.pair.isSome then throw "FILE carries a pair; only --to needs takes one"
+      unless n.decided.isEmpty do throw "FILE carries a Decided line; decide writes them"
+      pure { n with decided := line :: p.decided }
+  let newText := np.render
+  if let some t := target then
+    let bad := lintItem t newText
+    unless bad.isEmpty do throw s!"the decided item would not be valid: {"; ".intercalate bad}"
+  let title := np.title
+  let item : Item := { id, title }
+  let trailers := [s!"Rr2-decided: {id} by {a.by_}"] ++ (if target.isNone then [s!"Rr2-dropped: {id}"] else [])
+  let msgBody := (why.map (·.trimAscii.toString ++ "\n\n")).getD "" ++ line
+  let subject := s!"issues: decide {id} {title}{if target.isNone then " (dropped)" else ""}"
+  match target with
+  | none =>
+    let mut refs : List String := []
+    for (other, _) in ← itemFiles dir do
+      if other != id && ((← IO.FS.readFile (issuesDir dir / s!"{other}.md")).splitOn id).length > 1 then refs := refs ++ [other]
+    if !refs.isEmpty && !a.refsOk then
+      throw s!"{id} is named by {", ".intercalate refs}; --refs-ok drops it anyway"
+    return .committed (← publish l dir (remove o id) [] [id] subject (some msgBody) intent [] trailers)
+  | some t =>
+    let moved ← liftExcept <|
+      if t == sec then pure (o.modify k fun s => { s with items := s.items.set! j item })
+      else insert (remove o id) item (if a.top then .top t else .bottom t)
+    return .committed (← publish l dir moved [(id, newText)] [] subject (some msgBody) intent [] trailers)
+
+/-- Where the item `id` is, or went, from `HEAD`'s files and trailers, none
+when the history has no such item: its section and last commit when it is
+there; else the commit that deleted it, `finished` or `dropped` (the
+`Rr2-dropped` trailer), the answer it was dropped with (`Rr2-decided`), and
+the item that replaced it (a commit with `Rr2-replaces: ID -> NEW`). -/
+def whereIs (dir : System.FilePath) (id : String) : IO (Option String) := do
+  -- One commit for every look, so the answer is of one state.
+  let head := (← gitOk dir #["rev-parse", "HEAD"]).trimAscii.toString
+  let o ← IO.ofExcept (parse (← gitOk dir #["show", s!"{head}:issues/ORDER"]))
+  let trailerOf (sha key : String) : IO String :=
+    return (← gitOk dir #["log", "-1", s!"--format=%(trailers:key={key},valueonly)", sha]).trimAscii.toString
+  let last (extra : Array String) : IO String :=
+    return (← gitOk dir (#["log", "-1", "--format=%H", head] ++ extra)).trimAscii.toString
+  if let some (k, j) := locate o id then
+    let sha ← last #["--", s!"issues/{id}.md"]
+    return some s!"{id} is in {o[k]!.name}: {o[k]!.items[j]!.title} (last commit {sha})"
+  let gone ← last #["--diff-filter=D", "--", s!"issues/{id}.md"]
+  let mut out : List String := []
+  if !gone.isEmpty then
+    let dropped := (← trailerOf gone "Rr2-dropped") == id
+    out := out ++ [s!"{id} was {if dropped then "dropped" else "finished"} in {gone}: {(← gitOk dir #["log", "-1", "--format=%s", gone]).trimAscii}"]
+    let decided := ← trailerOf gone "Rr2-decided"
+    if !decided.isEmpty then out := out ++ [s!"decided: {decided}"]
+  -- A message that merely mentions the trailer is not it: the parsed trailer decides.
+  let hits ← gitOk dir #["log", "--format=%H", "--fixed-strings", s!"--grep=Rr2-replaces: {id} ->", head]
+  for rep in hits.splitOn "\n" |>.filter (!·.isEmpty) do
+    let named := (← trailerOf rep "Rr2-replaces").splitOn "\n" |>.map (·.trimAscii.toString)
+    if let some r := named.find? (·.startsWith s!"{id} ->") then
+      out := out ++ [s!"{id} was replaced: {r} (commit {rep})"]
+      break
+  return if out.isEmpty then none else some ("\n".intercalate out)
+
 /-- The item texts in the directory `dir`, one per file, by file name;
 none when it does not exist. Hidden files are not proposals. -/
 def readProposals (dir : System.FilePath) : IO (List String) := do
@@ -215,6 +360,8 @@ def usage (cmd : String) : String :=
        {cmd} move ID (--section next|proposed|needs [--top] | --top | --after ID) [--wait] [-F MSG]
        {cmd} edit ID [--wait] [-F MSG] FILE|-
        {cmd} finish ID [--proposals DIR] [--wait] [-F MSG]
+       {cmd} decide ID --by WHO [--round R] [--question Q] --choice N|TEXT --to next|proposed|needs|drop [--top] [--not-chosen TEXT] [--refs-ok] [--wait] [-F MSG] [FILE]
+       {cmd} where ID
        {cmd} status ID
        {cmd} apply"
 
@@ -225,6 +372,13 @@ structure Opts where
   msg : Option String := none
   proposals : Option String := none
   wait : Bool := false
+  by_ : Option String := none
+  round : Option String := none
+  question : Option String := none
+  choice : Option String := none
+  to : Option String := none
+  notChosen : Option String := none
+  refsOk : Bool := false
   rest : List String := []
 
 def parseOpts : List String → Except String Opts
@@ -239,6 +393,13 @@ def parseOpts : List String → Except String Opts
     pure { ← parseOpts more with after := some id }
   | "-F" :: f :: more => do pure { ← parseOpts more with msg := some f }
   | "--proposals" :: d :: more => do pure { ← parseOpts more with proposals := some d }
+  | "--by" :: v :: more => do pure { ← parseOpts more with by_ := some v }
+  | "--round" :: v :: more => do pure { ← parseOpts more with round := some v }
+  | "--question" :: v :: more => do pure { ← parseOpts more with question := some v }
+  | "--choice" :: v :: more => do pure { ← parseOpts more with choice := some v }
+  | "--to" :: v :: more => do pure { ← parseOpts more with to := some v }
+  | "--not-chosen" :: v :: more => do pure { ← parseOpts more with notChosen := some v }
+  | "--refs-ok" :: more => do pure { ← parseOpts more with refsOk := true }
   | a :: more => do
     if a.startsWith "-" && a != "-" then .error s!"unknown option {a}"
     let o ← parseOpts more
@@ -307,6 +468,11 @@ def runIntent (l : Locked) (dir : System.FilePath) (i : Intent) : IO (Except Str
   | "edit" => return (← editIn l dir i.id i.item i.text i.why)
   | "finish" =>
     return (← finishIn l dir i.id i.item i.proposals i.why).map fun (added, sha) => " ".intercalate (added ++ [sha])
+  | "decide" =>
+    let some a := i.decide | return .error "a decide intent without its arguments"
+    return (← decideIn l dir i.id i.item a (if i.text.isEmpty then none else some i.text) i.why).map fun
+      | .committed sha => sha
+      | .alreadyThere => s!"{i.item} is already decided"
   | c => return .error s!"unknown command {c}"
 
 /-- Settles the intent `i` and records its outcome: already recorded, there
@@ -440,6 +606,30 @@ def cli (prog cmd : String) (before : Locked → System.FilePath → IO Unit) (a
         | some d => readProposals d
         | none => pure []
       submit prog dir before o.wait { draft with item := id, proposals }
+    | "decide", id :: file =>
+      checkId id
+      let (some by_, some choice, some dest) := (o.by_, o.choice, o.to)
+        | throw (IO.userError s!"decide needs --by, --choice and --to\n{usage cmd}")
+      let text ← match file with
+        | [f] =>
+          let t ← readText f
+          if t.trimAscii.isEmpty then throw (IO.userError "FILE is empty: give the item's text or no FILE")
+          pure t
+        | [] => pure ""
+        | _ => throw (IO.userError (usage cmd))
+      -- The day by git's own clock and identity: `NAME <EMAIL> EPOCH ZONE`.
+      let ident := ((← gitOk dir #["var", "GIT_COMMITTER_IDENT"]).trimAscii.toString.splitOn " ").reverse
+      let some secs := (ident.getD 1 "").toNat?
+        | throw (IO.userError s!"git gives no date: {ident}")
+      let a : DecideArgs :=
+        { by_ := by_, round := o.round, choice := choice, dest := dest, top := o.top, refsOk := o.refsOk,
+          question := o.question, notChosen := o.notChosen, date := dateOf secs }
+      submit prog dir before o.wait { draft with item := id, text, decide := some a }
+    | "where", [id] =>
+      checkId id
+      match ← whereIs dir id with
+      | some t => IO.println t; return 0
+      | none => throw (IO.userError s!"no item {id} in the history")
     | "apply", [] =>
       let drain := fun l => do before l dir; applyPending l dir
       withLock prog dir drain

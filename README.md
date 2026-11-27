@@ -10,6 +10,8 @@ issueq add [--section next|proposed|needs | --after ID] [--top] [--wait] [-F MSG
 issueq move ID (--section next|proposed|needs [--top] | --top | --after ID) [--wait] [-F MSG]
 issueq edit ID [--wait] [-F MSG] FILE|-
 issueq finish ID [--proposals DIR] [--wait] [-F MSG]
+issueq decide ID --by WHO [--round R] [--question Q] --choice N|TEXT --to next|proposed|needs|drop [--top] [--not-chosen TEXT] [--refs-ok] [--wait] [-F MSG] [FILE]
+issueq where ID
 issueq status ID
 issueq apply
 ```
@@ -25,9 +27,44 @@ A command exits 0 only when its change was made and printed (a `move` to
 where the item already is changes nothing and says so), 1 when it failed or
 was rejected, 2 when it is still pending (below).
 
+## Answering a question: `decide`
+
+A question item (in "Needs a decision", its first body lines the pair
+`Question: ...?` and `Options: a | b | ...`) is answered by one command, one
+commit or none, keeping the item's id and the file's history:
+
+- `--choice` is an option's number (from 1) or its text; the `Not chosen:`
+  list is the other options, joined by ` | ` (`--not-chosen` overrides it).
+- The pair is replaced by `Decided by WHO DATE (round R): CHOICE. Not chosen:
+  OTHERS.` (DATE is the UTC day by git's clock, fixed in the intent); earlier
+  Decided lines stay below it, newest first.
+- `FILE`, when given, is the revised item text (title first) without a pair
+  or Decided line; for `--to needs` (a further question) it starts, below the
+  title, with the new pair, and the Decided line goes below that pair.
+- `--to next` (`--top` puts it first), `proposed`, `needs`, or `drop`, which
+  removes the file in the same commit and fails naming the items that name
+  the id unless `--refs-ok`.
+- The old and the new text are checked with `lintItem` (`Issueq/Format.lean`),
+  the one rule set of item texts (`decide` applies it; `issueq`'s other
+  changes do not, and a linter such as `rr2 issue lint` is to call it): a pair in Needs, none in Next, Proposed
+  either way, Decided lines right below the pair or title in their form.
+  `--choice` takes an option's own text before a number. `--question Q` fails when the item no longer asks `Q`.
+- The commit carries `Rr2-decided: ID by WHO` (and `Rr2-dropped: ID` for a
+  drop) beside the queue's trailers; its body is the Decided line.
+- A repeat of the same answer into the same section commits nothing and
+  exits 0 (`ID is already decided`); any other item outside Needs fails with
+  `already decided: LINE, commit SHA`. A repeat of a `--to needs` answer is
+  not recognised: the item is in Needs again with its further question.
+- It is an intent like the other commands (below).
+
+`issueq where ID` resolves an id, live or gone, from `HEAD`: its section and
+last commit; else the commit that deleted it, whether it was finished or
+dropped, and its `Rr2-decided` trailer; and a commit with `Rr2-replaces: ID
+-> NEW`. It exits 1 when the history knows no such item.
+
 ## Intents
 
-Every `add`, `move`, `edit` and `finish` first publishes a durable
+Every `add`, `move`, `edit`, `finish` and `decide` first publishes a durable
 *intent* (the command, its anchor, the text and the message, a new id: the
 new item's id for an `add`) in `issueq/intents/` of the git common dir, then
 takes the lock without waiting and applies it. When another holds the lock
@@ -100,10 +137,10 @@ run's worktree and its refs, never `main` (rr2's `Rr2/Integrate.lean`,
 
 | Module | What it holds |
 | --- | --- |
-| `Issueq/Format.lean` | the format, purely: `parse`, `render`, `check`, `insert`, `remove`, `locate`, `titleOf`, ids |
+| `Issueq/Format.lean` | the format, purely: `parse`, `render`, `check`, `insert`, `remove`, `locate`, `titleOf`, ids; an item's text (`splitParts`, `lintItem`, `decidedLine`, `resolveChoice`) |
 | `Issueq/Git.lean` | git as the queue runs it (`gitAs`, `gitOk`, `mainCheckout`) and the lock (`withLock`, `tryWithLock`, `Locked`) |
 | `Issueq/Intent.lean` | the durable intents and outcomes, and the claim of a new id |
-| `Issueq.lean` | the changes (`addIn`, `moveIn`, `editIn`, `finishIn`: each under a `Locked`, giving a rejection as `Except.error`), their application (`applyPending`, `handoff`) and the command line (`cli`) |
+| `Issueq.lean` | the changes (`addIn`, `moveIn`, `editIn`, `finishIn`, `decideIn`: each under a `Locked`, giving a rejection as `Except.error`), their application (`applyPending`, `handoff`) and the command line (`cli`) |
 
 Consumers pin it by commit; each pinned commit carries a tag `pin/<sha12>`.
 

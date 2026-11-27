@@ -11,6 +11,9 @@ open Issueq
 def sampleOrder : String :=
   "## Next, in order\n\naaaaaa First item\nbbbbbb Second item\n\n## Proposed\n\n## Needs a decision\n\ncccccc Third item\n"
 
+def samplePair : String := "Question: Which?\nOptions: a | b\n"
+def sampleDec : String := "Decided by me 2026-11-27 (round x): a. Not chosen: b.\n"
+
 def formatChecks : List (String × Bool) :=
   let o := (parse sampleOrder).toOption.getD #[]
   let it (id : String) : Item := { id, title := s!"T {id}" }
@@ -37,6 +40,24 @@ def formatChecks : List (String × Bool) :=
         && check o (files.set 0 ("aaaaaa", "Other title")) == ["issues/aaaaaa.md's title is not its title in issues/ORDER"]
         && check ((insert o { id := "aaaaaa", title := "First item" } (.top "Proposed")).toOption.getD #[]) files
           == ["aaaaaa is listed more than once in issues/ORDER"]),
+    ("format: Rule 5's item forms: the pair in Needs, none in Next, a Decided line anywhere below the title, a pair above a Decided line in Needs",
+      lintItem "Needs a decision" s!"T\n\n{samplePair}\nBody\n" == []
+        && lintItem "Needs a decision" s!"T\n\n{samplePair}{sampleDec}\nBody\n" == []
+        && lintItem "Next, in order" s!"T\n\n{sampleDec}\nBody\n" == []
+        && lintItem "Proposed" s!"T\n\n{samplePair}\nBody\n" == [] && lintItem "Proposed" "T\n\nBody\n" == []
+        && (lintItem "Needs a decision" s!"T\n\n{sampleDec}\nBody\n").length == 1
+        && (lintItem "Next, in order" s!"T\n\n{samplePair}\nBody\n").length == 1
+        && (lintItem "Proposed" "T\n\nQuestion: Which?\n\nBody\n") != []
+        && (lintItem "Next, in order" "T\n\nDecided by me\n\nBody\n") != []
+        && (lintItem "Needs a decision" s!"T\n\n{sampleDec}{samplePair}\nBody\n") != []
+        && lintItem "Next, in order" "T\n\nDecided by me 2026-11-27: a. Not chosen: b.\n" == []
+        && lintItem "Next, in order" "T\n\nDecided by me 27-11-2026: a. Not chosen: b.\n" != []
+        && (splitParts s!"T\n\n{samplePair}{sampleDec}\nBody\n").render == s!"T\n\n{samplePair}{sampleDec}\nBody\n"),
+    ("format: a Unix time's date, and a choice by number or text",
+      dateOf 0 == "1970-01-01" && dateOf 1795739000 == "2026-11-27" && dateOf 951782400 == "2000-02-29"
+        && (resolveChoice ["a", "b", "c"] "2").toOption == some ("b", ["a", "c"])
+        && (resolveChoice ["a", "b", "c"] "c").toOption == some ("c", ["a", "b"])
+        && (resolveChoice ["a", "b"] "3" matches .error _) && (resolveChoice ["a", "b"] "z" matches .error _)),
     ("format: a fresh id has the queue's format",
       isIssueId (idFrom (ByteArray.mk #[0, 31, 32, 255, 100, 7]))
         && idFrom (ByteArray.mk #[0, 25, 26, 31, 32, 57]) == "az27az") ]
@@ -377,6 +398,120 @@ def intents : IO (List (String × Bool)) := inTemp fun tmp => do
     ("intent: a holder that lets go applies what was queued meanwhile, once, by its handoff", handed),
     ("intent: a command that cannot be applied for a dirty issues/ is pending, not failed, and is applied once mended", mended)]
 
+/-- `decide` and `where`: one commit that keeps the id and the file's
+history, the repeat that changes nothing, and each failure leaving the tree,
+the index and `HEAD` as they were. -/
+def decides : IO (List (String × Bool)) := inTemp fun tmp => do
+  let repo := tmp / "repo"
+  queueRepo repo
+  let ask (name : String) : IO String := do
+    IO.FS.writeFile (tmp / name) "Which way?\n\nQuestion: Which one?\nOptions: alpha | beta | gamma\n\nBody text.\n"
+    let (_, out, _) ← issueq repo ["add", "--section", "needs", (tmp / name).toString]
+    return (out.splitOn " ").headD ""
+  let q1 ← ask "q1.md"
+  let q2 ← ask "q2.md"
+  let q3 ← ask "q3.md"
+  let snapshot : IO String := do
+    return (← gitOk repo #["status", "--porcelain", "--untracked-files=all"]) ++ (← headOf repo)
+      ++ (← IO.FS.readFile (repo / "issues" / "ORDER")) ++ (← IO.FS.readFile (repo / "issues" / s!"{q1}.md"))
+  let dec (id : String) (args : List String) := issueq repo (["decide", id, "--by", "owner", "--round", "r1"] ++ args)
+  -- A failure leaves everything as it was.
+  let snap0 ← snapshot
+  let (f1, _, _) ← dec q1 ["--choice", "delta", "--to", "next"]
+  let (f2, _, _) ← dec q1 ["--choice", "9", "--to", "next"]
+  let (f3, _, _) ← dec "aaaaaa" ["--choice", "1", "--to", "next"]
+  let (f4, _, _) ← dec q1 ["--choice", "1", "--to", "needs"]
+  let (f5, _, e5) ← dec q1 ["--choice", "1", "--to", "next", "--question", "Another?"]
+  let failed := f1 == 1 && f2 == 1 && f3 == 1 && f4 == 1 && f5 == 1 && (e5.splitOn "stale question").length > 1
+    && (← snapshot) == snap0
+  -- The answer: one commit, the id kept, the pair replaced.
+  let before ← headOf repo
+  let (c1, out1, _) ← dec q1 ["--choice", "2", "--to", "next", "--top"]
+  let text ← IO.FS.readFile (repo / "issues" / s!"{q1}.md")
+  let answered := c1 == 0 && out1 == s!"{← headOf repo}\n" && (← headOf repo "HEAD~1") == before
+    && (← idsOf repo).headD [] == [q1, "aaaaaa", "bbbbbb", "cccccc"]
+    && ((text.splitOn "\n").getD 2 "").startsWith "Decided by owner "
+    && (text.splitOn "(round r1): beta. Not chosen: alpha | gamma.\n").length == 2
+    && (text.splitOn "Question:").length == 1 && lintItem "Next, in order" text == []
+    && (← gitOk repo #["log", "-1", "--format=%(trailers:key=Rr2-decided,valueonly)"]).trimAscii.toString == s!"{q1} by owner"
+    && ((← gitOk repo #["log", "--follow", "--format=%H", "--", s!"issues/{q1}.md"]).splitOn "\n" |>.filter (!·.isEmpty)).length == 2
+  -- The same answer again: nothing; another answer: refused naming the line.
+  let head1 ← headOf repo
+  let (r1, o1, _) ← dec q1 ["--choice", "beta", "--to", "next", "--top"]
+  let (r2, _, e2) ← dec q1 ["--choice", "1", "--to", "next"]
+  let (r3, _, _) ← dec q1 ["--choice", "2", "--to", "proposed"]
+  let repeated0 := r1 == 0 && o1 == s!"{q1} is already decided\n" && (← headOf repo) == head1
+    && r2 == 1 && (e2.splitOn "already decided: Decided by owner").length > 1 && (e2.splitOn s!"commit {head1}").length > 1
+    && r3 == 1
+  -- An edit after the answer does not make the repeat a different answer.
+  IO.FS.writeFile (tmp / "edited.md") (text ++ "\nAdded later.\n")
+  discard <| issueq repo ["edit", q1, (tmp / "edited.md").toString]
+  let head1b ← headOf repo
+  let (r4, _, _) ← dec q1 ["--choice", "beta", "--to", "next", "--top"]
+  let repeated := repeated0 && r4 == 0 && (← headOf repo) == head1b
+  -- A further question: the Decided line goes below the new pair, in Needs.
+  IO.FS.writeFile (tmp / "further.md") "Which way, then?\n\nQuestion: How fast?\nOptions: slow | fast\n\nBody.\n"
+  let (n1, _, _) ← issueq repo ["decide", q2, "--by", "owner", "--choice", "1", "--to", "needs", (tmp / "further.md").toString]
+  let t2 ← IO.FS.readFile (repo / "issues" / s!"{q2}.md")
+  let head2a ← headOf repo
+  let (n3, _, _) ← issueq repo ["decide", q2, "--by", "owner", "--choice", "1", "--to", "needs", (tmp / "further.md").toString]
+  let (n4, _, _) ← issueq repo ["decide", q2, "--by", "owner", "--choice", "alpha", "--to", "needs", (tmp / "further.md").toString]
+  let again := n3 == 0 && n4 == 0 && (← headOf repo) == head2a
+  let (n2, _, _) ← issueq repo ["decide", q3, "--by", "owner", "--choice", "1", "--to", "needs"]
+  let further := n1 == 0 && lintItem "Needs a decision" t2 == [] && (splitParts t2).question == some "How fast?"
+    && (splitParts t2).decided.length == 1 && (← readChecked repo)[0]!.items.size == 4 && n2 == 1 && again
+  -- A drop is refused while another item names the id, then made.
+  IO.FS.writeFile (tmp / "ref.md") s!"Refers\n\nSee {q3}.\n"
+  discard <| issueq repo ["add", "--section", "proposed", (tmp / "ref.md").toString]
+  let snap1 ← snapshot
+  let (d1, _, e1) ← dec q3 ["--choice", "3", "--to", "drop"]
+  let refused := d1 == 1 && (e1.splitOn "--refs-ok").length > 1 && (← snapshot) == snap1
+  let (d2, _, _) ← dec q3 ["--choice", "3", "--to", "drop", "--refs-ok"]
+  let head2 ← headOf repo
+  let (d3, _, _) ← dec q3 ["--choice", "3", "--to", "drop", "--refs-ok"]
+  let (w1, wout, _) ← issueq repo ["where", q3]
+  let (w2, wlive, _) ← issueq repo ["where", q1]
+  let (w3, _, _) ← issueq repo ["where", "zzzzzz"]
+  let (d4, _, e4) ← dec q3 ["--choice", "1", "--to", "drop", "--refs-ok"]
+  let dropped := d4 == 1 && (e4.splitOn "already decided: Decided by owner").length > 1 && d2 == 0 && !(← (repo / "issues" / s!"{q3}.md").pathExists) && d3 == 0 && (← headOf repo) == head2
+    && (← gitOk repo #["log", "-1", "--format=%(trailers:key=Rr2-dropped,valueonly)"]).trimAscii.toString == q3
+    && w1 == 0 && (wout.splitOn s!"{q3} was dropped in {head2}").length > 1 && (wout.splitOn s!"decided: {q3} by owner").length > 1
+    && w2 == 0 && (wlive.splitOn s!"{q1} is in Next, in order").length > 1 && w3 == 1
+  return [("decide: a failed decide (bad choice, not in Needs, no further question, stale question) leaves the tree, the index and HEAD as they were", failed),
+    ("decide: one commit, the id kept, the pair replaced by the Decided line, the trailer, the file's history spans it", answered),
+    ("decide: the same answer again makes no commit; another answer is refused naming the line and the commit", repeated0),
+    ("decide: --to needs asks a further question with the Decided line below it", further),
+    ("decide: a repeat after an edit, of a further question, or of a drop with another answer, is told apart from the answer it repeats", repeated),
+    ("decide: a drop is refused while an item names the id, then removes the file with its trailers, and where resolves the dropped id", refused && dropped)]
+
+/-- A decide whose commit fails after it wrote and staged its files leaves
+`issues/` and the index as `HEAD` has them; `where` names a finished and a
+replaced item, a mention of the trailer in another message not shadowing the
+real one. -/
+def decideRollback : IO (List (String × Bool)) := inTemp fun tmp => do
+  let repo := tmp / "repo"
+  queueRepo repo
+  IO.FS.writeFile (tmp / "q.md") "Which way?\n\nQuestion: Which one?\nOptions: alpha | beta\n"
+  let (_, out, _) ← issueq repo ["add", "--section", "needs", (tmp / "q.md").toString]
+  let q := (out.splitOn " ").headD ""
+  let before ← headOf repo
+  discard <| gitOk repo #["config", "commit.gpgsign", "true"]
+  discard <| gitOk repo #["config", "gpg.program", (tmp / "no-such-signer").toString]
+  let (c, _, e) ← issueq repo ["decide", q, "--by", "owner", "--choice", "1", "--to", "next"]
+  let status ← gitOk repo #["status", "--porcelain", "--untracked-files=all"]
+  let undone := c == 2 && (e.splitOn "git commit").length > 1 && status.trimAscii.isEmpty && (← headOf repo) == before
+    && (← IO.FS.readFile (repo / "issues" / s!"{q}.md")).startsWith "Which way?\n\nQuestion:"
+  discard <| gitOk repo #["config", "commit.gpgsign", "false"]
+  discard <| issueq repo ["finish", "aaaaaa"]
+  let (w1, o1, _) ← issueq repo ["where", "aaaaaa"]
+  discard <| gitOk repo #["commit", "-q", "--allow-empty", "-m", "replaced\n\nRr2-replaces: aaaaaa -> bbbbbb"]
+  discard <| gitOk repo #["commit", "-q", "--allow-empty", "-m", "mentions Rr2-replaces: aaaaaa -> zzzzzz in prose, no trailer"]
+  let (w2, o2, _) ← issueq repo ["where", "aaaaaa"]
+  return [("decide: a failed commit leaves issues/ and the index as HEAD has them, the decide pending", undone),
+    ("where: a finished item, and its replacement named by the trailer, a prose mention not shadowing it",
+      w1 == 0 && (o1.splitOn "aaaaaa was finished in").length > 1 && (o1.splitOn "replaced").length == 1
+        && w2 == 0 && (o2.splitOn "aaaaaa -> bbbbbb").length > 1 && (o2.splitOn "zzzzzz").length == 1)]
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["hold-queue", dir] =>
@@ -393,7 +528,7 @@ def main (args : List String) : IO UInt32 := do
     -- 4 s on the owner's M1 (measured 2026-11-15).
     Posix.alarm 300 -- delay: test deadline: the whole suite
     let results := formatChecks ++ (← ownQueue) ++ (← changes) ++ (← moves) ++ (← failures)
-      ++ (← twoWriters) ++ (← killedHolder) ++ (← intents)
+      ++ (← twoWriters) ++ (← killedHolder) ++ (← intents) ++ (← decides) ++ (← decideRollback)
     let mut failed := 0
     for (name, ok) in results do
       IO.println s!"{if ok then "ok  " else "FAIL"} {name}"

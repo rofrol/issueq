@@ -1,4 +1,6 @@
 issueq accepts an item title of any length, so whole paragraphs became titles
+
+Requires: none
 Reported 2026-11-21 by the agent-kit-73 session at the user's request, who asked that the process be fixed, not only the mess. issueq checks only that an item's first line (its title) is non-empty (`Issueq.lean:110,143,158`); `Issueq/Format.lean:37-56` accepts any `ID TITLE` line in ORDER. So a writer can make a whole paragraph the title: agent-kit's ORDER holds 48 titles over 100 characters (32 over 150, up to 1301), all from ddab96e (2026-10-30, `ad todo convert` of TODO.md paragraphs, each file one line); across the user's repositories about 240 ORDER titles exceed 100 characters (agentdeck 44, agent-queue-workflow 44, rr2 46, lang-for-ai 22, ekklesiai.org 11, others fewer). Item 43sprq in agent-kit showed the extreme: a watcher appended evidence to the first line (8946 chars) and rr2 refused every queue change until a hand repair (2026-11-15). These titles land in the AgentDeck sidebar, in the "First item of Next" line injected into every prompt, and in `issues: add ID TITLE` commit subjects.
 
 Settled with the models (round 20261121-220246-982e: sol, hydrogen, fable agree on the place and shape; the limit differs):
@@ -8,6 +10,8 @@ Settled with the models (round 20261121-220246-982e: sol, hydrogen, fable agree 
 - No policy line; the refusal carries the rule.
 - AgentDeck's `ad todo convert` writes through issueq (or the same check) and is refused like any writer; no mechanical first-sentence split.
 - Existing titles are repaired by agents through `rr2 issue edit` per repository (each repository's own queue), checked mechanically: the new body equals the old first line.
-Open for the owner: N = 100 (hydrogen, fable: sidebar, prompt line, commit subject) or 150 (sol); the counts above are the cost of each.
+Decided by the user 2026-11-29: N = 100 code points; the item is approved. The user said yes to agent-kit item iugn32, which asked for this limit. The counts above had been given as the cost of each limit; 150 (sol) was not chosen.
 
 Added 2026-11-21 at the user's direction: the order of the fix starts with the item file, not ORDER. `issues/ID.md` is the source; its shape is the rule: a short first line (the title), an empty line, then the body. ORDER's `ID TITLE` line only mirrors that first line. So the check is a check of the item file's shape (first line within the limit, and a long single-line file refused as "title missing: the text has no separate title"), applied where the file is written and reported by `check`; ORDER's length follows from it. The 32/48 agent-kit items are exactly files of one long line with no title of their own.
+
+From round 20261129-041655-ad75 (agent-kit, 2026-11-29): check a run's proposal when the run writes it, as a refusal at integration comes too late (rr2's part of the adoption); generators write a short title and put paths in the body; `check` also reports ORDER lines that differ from the item file. agent-kit's own titles were shortened that day.

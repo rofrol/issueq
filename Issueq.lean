@@ -14,7 +14,8 @@ the paths it changed, by path, with the trailers `Queue-change: rr2`, which
 marks the commits made this way, and `Queue-intent: ID`, which names the
 intent the commit applied. A failure before the commit puts `issues/` back
 as it was in `HEAD`, which it was before the change. A change that the
-queue's content forbids (an item that is not there, an empty title) is a
+queue's content forbids (an item that is not there, a title that
+`checkedTitle` refuses) is a
 rejection, an `Except.error` with the reason, and touches nothing; any other
 failure throws.
 
@@ -139,7 +140,7 @@ def locateIn (l : Locked) (dir : System.FilePath) (o : Order) (id : String) : Ch
 def addIn (l : Locked) (dir : System.FilePath) (id : String) (text : String) (place : Place) (why : Option String) :
     IO (Except String String) := change l dir do
   let o ← readChecked dir
-  let some title := titleOf text | throw "the item's first line, its title, is empty"
+  let title ← liftExcept (checkedTitle text)
   if (ids o ++ (← itemFiles dir).map (·.1)).contains id then throw s!"the id {id} is taken"
   if let .after a := place then discard <| locateIn l dir o a
   let o ← liftExcept (insert o { id, title } place)
@@ -173,7 +174,7 @@ def editIn (l : Locked) (dir : System.FilePath) (intent : String) (id : String) 
     IO (Except String String) := change l dir do
   let o ← readChecked dir
   discard <| locateIn l dir o id
-  let some title := titleOf text | throw "the item's first line, its title, is empty"
+  let title ← liftExcept (checkedTitle text)
   let o := o.map fun s => { s with items := s.items.map fun i => if i.id == id then { i with title } else i }
   publish l dir o [(id, text)] [] s!"issues: edit {id} {title}" why intent
 
@@ -187,8 +188,10 @@ def finishIn (l : Locked) (dir : System.FilePath) (intent : String) (id : String
   let mut o := remove o id
   let mut taken := ids o ++ (← itemFiles dir).map (·.1)
   let mut added : List (String × String) := []
-  for text in proposals do
-    let some t := titleOf text | throw "a proposal's first line, its title, is empty"
+  for (text, n) in proposals.zipIdx 1 do
+    let t ← match checkedTitle text with
+      | .ok t => pure t
+      | .error why => throw s!"proposal {n} of {proposals.length}, `{(titleOf text).getD "" |>.take 40}`: {why}"
     let pid ← freshId taken
     taken := pid :: taken
     o ← liftExcept (insert o { id := pid, title := t } (.bottom "Proposed"))
@@ -280,6 +283,7 @@ def decideIn (l : Locked) (dir : System.FilePath) (intent : String) (id : String
       pure { p with pair := none, decided := line :: p.decided }
     | some t =>
       if target.isNone then throw "a drop takes no FILE: the item is removed"
+      discard <| liftExcept (checkedTitle t)
       let n := splitParts t
       if target == some "Needs a decision" then
         unless n.pair.isSome do throw "FILE must carry the further question's Question:/Options: pair right below its title"
@@ -341,6 +345,21 @@ def whereIs (dir : System.FilePath) (id : String) : IO (Option String) := do
       break
   return if out.isEmpty then none else some ("\n".intercalate out)
 
+/-- Everything wrong with the queue as `HEAD` of `dir` has it: ORDER's
+format, `check` (ORDER against the item files, a line differing from its
+file included) and `checkTitles`. It reads one commit, so it needs no lock;
+an uncommitted edit is not seen (the next change refuses it). -/
+def checkQueue (dir : System.FilePath) : IO (List String) := do
+  let head := (← gitOk dir #["rev-parse", "HEAD"]).trimAscii.toString
+  let order ← gitOk dir #["show", s!"{head}:issues/ORDER"]
+  let names := (← gitOk dir #["ls-tree", "--name-only", s!"{head}:issues"]).splitOn "\n"
+  let ids := names.filterMap fun n => (n.dropSuffix? ".md").map (·.toString) |>.filter isIssueId
+  let files ← ids.mapM fun id => do return (id, ← gitOk dir #["show", s!"{head}:issues/{id}.md"])
+  let queue := match parse order with
+    | .ok o => check o (files.map fun (id, text) => (id, (titleOf text).getD ""))
+    | .error e => [e]
+  return queue ++ checkTitles files
+
 /-- The item texts in the directory `dir`, one per file, by file name;
 none when it does not exist. Hidden files are not proposals. -/
 def readProposals (dir : System.FilePath) : IO (List String) := do
@@ -362,6 +381,7 @@ def usage (cmd : String) : String :=
        {cmd} finish ID [--proposals DIR] [--wait] [-F MSG]
        {cmd} decide ID --by WHO [--round R] [--question Q] --choice N|TEXT --to next|proposed|needs|drop [--top] [--not-chosen TEXT] [--refs-ok] [--wait] [-F MSG] [FILE]
        {cmd} where ID
+       {cmd} check
        {cmd} status ID
        {cmd} apply"
 
@@ -630,6 +650,10 @@ def cli (prog cmd : String) (before : Locked → System.FilePath → IO Unit) (a
       match ← whereIs dir id with
       | some t => IO.println t; return 0
       | none => throw (IO.userError s!"no item {id} in the history")
+    | "check", [] =>
+      let bad ← checkQueue dir
+      for b in bad do IO.println b
+      return if bad.isEmpty then 0 else 1
     | "apply", [] =>
       let drain := fun l => do before l dir; applyPending l dir
       withLock prog dir drain

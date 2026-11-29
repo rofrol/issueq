@@ -14,6 +14,9 @@ def sampleOrder : String :=
 def samplePair : String := "Question: Which?\nOptions: a | b\n"
 def sampleDec : String := "Decided by me 2026-11-27 (round x): a. Not chosen: b.\n"
 
+/-- A title of exactly 100 code points, 200 bytes in UTF-8. -/
+def longest : String := String.ofList (List.replicate 100 'ż')
+
 def formatChecks : List (String × Bool) :=
   let o := (parse sampleOrder).toOption.getD #[]
   let it (id : String) : Item := { id, title := s!"T {id}" }
@@ -58,6 +61,19 @@ def formatChecks : List (String × Bool) :=
         && (resolveChoice ["a", "b", "c"] "2").toOption == some ("b", ["a", "c"])
         && (resolveChoice ["a", "b", "c"] "c").toOption == some ("c", ["a", "b"])
         && (resolveChoice ["a", "b"] "3" matches .error _) && (resolveChoice ["a", "b"] "z" matches .error _)),
+    ("format: a title is at most 100 code points, not bytes, and a refused one says how to repair it, nothing truncated",
+      (checkedTitle s!"{longest}\n\nBody\n").toOption == some longest
+        && (checkedTitle s!"{longest}  \n").toOption == some longest
+        && (match checkedTitle s!"{longest}x\n\nBody\n" with
+          | .error e => e == s!"the title has 101 code points, over 100: {titleRepair}"
+          | .ok _ => false)
+        && (match checkedTitle s!"{longest}x\n\n \n" with
+          | .error e => e.startsWith "title missing: the text has no separate title"
+          | .ok _ => false)
+        && (checkedTitle "\nBody\n") matches .error _),
+    ("format: checkTitles names each item file whose title is refused",
+      checkTitles [("aaaaaa", "Short\n"), ("bbbbbb", s!"{longest}x\n\nBody\n")]
+        == [s!"issues/bbbbbb.md: the title has 101 code points, over 100: {titleRepair}"]),
     ("format: a fresh id has the queue's format",
       isIssueId (idFrom (ByteArray.mk #[0, 31, 32, 255, 100, 7]))
         && idFrom (ByteArray.mk #[0, 25, 26, 31, 32, 57]) == "az27az") ]
@@ -512,6 +528,78 @@ def decideRollback : IO (List (String × Bool)) := inTemp fun tmp => do
       w1 == 0 && (o1.splitOn "aaaaaa was finished in").length > 1 && (o1.splitOn "replaced").length == 1
         && w2 == 0 && (o2.splitOn "aaaaaa -> bbbbbb").length > 1 && (o2.splitOn "zzzzzz").length == 1)]
 
+/-- The title limit through the executable: each write path refuses a longer
+title with nothing changed; an item that already has one (written by hand)
+blocks no other change, is named by `check` and repaired by `edit`. -/
+def titles : IO (List (String × Bool)) := inTemp fun tmp => do
+  let repo := tmp / "repo"
+  queueRepo repo
+  let long := longest ++ "x"
+  IO.FS.writeFile (tmp / "long.md") s!"{long}\n\nBody.\n"
+  IO.FS.writeFile (tmp / "oneline.md") s!"{long}\n"
+  IO.FS.writeFile (tmp / "q.md") "Which way?\n\nQuestion: Which one?\nOptions: alpha | beta\n"
+  let (_, qout, _) ← issueq repo ["add", "--section", "needs", (tmp / "q.md").toString]
+  let q := (qout.splitOn " ").headD ""
+  IO.FS.createDirAll (tmp / "props")
+  IO.FS.writeFile (tmp / "props" / "1.md") "A short proposal\n"
+  IO.FS.writeFile (tmp / "props" / "2.md") s!"{long}\n\nBody.\n"
+  let snapshot : IO String := do
+    return (← gitOk repo #["status", "--porcelain", "--untracked-files=all"]) ++ (← headOf repo)
+  let before ← snapshot
+  let refused (args : List String) (what : String) : IO Bool := do
+    let (code, _, err) ← issueq repo args
+    return code == 1 && (err.splitOn what).length > 1 && (err.splitOn titleRepair).length > 1 && (← snapshot) == before
+  let over := "the title has 101 code points, over 100"
+  let add ← refused ["add", (tmp / "long.md").toString] over
+  let oneLine ← refused ["add", (tmp / "oneline.md").toString] "title missing: the text has no separate title"
+  let edit ← refused ["edit", "aaaaaa", (tmp / "long.md").toString] over
+  let finish ← refused ["finish", "aaaaaa", "--proposals", (tmp / "props").toString] "proposal 2 of 2"
+  let decide ← refused ["decide", q, "--by", "owner", "--choice", "1", "--to", "next", (tmp / "long.md").toString] over
+  let (clean, cleanOut, _) ← issueq repo ["check"]
+  -- A title of exactly the limit is taken.
+  IO.FS.writeFile (tmp / "full.md") s!"{longest}\n\nBody.\n"
+  let (full, _, _) ← issueq repo ["add", (tmp / "full.md").toString]
+  -- Written by hand, past the executable: two long titles.
+  let byHand (id : String) : IO Unit := do
+    let order ← IO.FS.readFile (repo / "issues" / "ORDER")
+    let old := (titleOf (← IO.FS.readFile (repo / "issues" / s!"{id}.md"))).getD ""
+    IO.FS.writeFile (repo / "issues" / "ORDER") (order.replace s!"{id} {old}\n" s!"{id} {long}\n")
+    IO.FS.writeFile (repo / "issues" / s!"{id}.md") (if id == q then
+      s!"{long}\n\nQuestion: Which one?\nOptions: alpha | beta\n" else s!"{long}\n\nBody.\n")
+  byHand "bbbbbb"
+  byHand q
+  -- Not committed yet: `check` reads `HEAD`, not the files.
+  let (uncommitted, uncommittedOut, _) ← issueq repo ["check"]
+  let unseen := uncommitted == 0 && uncommittedOut.isEmpty
+  discard <| gitOk repo #["commit", "-q", "-m", "by hand", "--", "issues"]
+  let head ← headOf repo
+  let (found, foundOut, _) ← issueq repo ["check"]
+  let named := found == 1 && (foundOut.splitOn over).length == 3
+    && (foundOut.splitOn "issues/bbbbbb.md: ").length == 2 && (foundOut.splitOn s!"issues/{q}.md: ").length == 2
+    && (← headOf repo) == head
+  let (m1, _, _) ← issueq repo ["move", "bbbbbb", "--top"]
+  let (m2, _, _) ← issueq repo ["edit", "cccccc", (tmp / "full.md").toString]
+  let (m3, _, _) ← issueq repo ["decide", q, "--by", "owner", "--choice", "1", "--to", "next"]
+  IO.FS.writeFile (tmp / "repair.md") s!"Short name\n\n{long}\n"
+  let (r1, _, _) ← issueq repo ["edit", "bbbbbb", (tmp / "repair.md").toString]
+  let (r2, _, _) ← issueq repo ["finish", q]
+  let (after, _, _) ← issueq repo ["check"]
+  -- An ORDER line that differs from its item file.
+  let order ← IO.FS.readFile (repo / "issues" / "ORDER")
+  IO.FS.writeFile (repo / "issues" / "ORDER") (order.replace "aaaaaa First item" "aaaaaa Another title")
+  discard <| gitOk repo #["commit", "-q", "-m", "by hand", "--", "issues"]
+  let (differs, differsOut, _) ← issueq repo ["check"]
+  return [("title: add, edit, a finish's proposal and a decide's FILE refuse a title over the limit, nothing changed",
+      add && oneLine && edit && finish && decide),
+    ("title: a title of exactly the limit is added, and check of a good queue prints nothing and exits 0",
+      full == 0 && clean == 0 && cleanOut.isEmpty),
+    ("title: check names each item over the limit, exits 1 and changes nothing", named),
+    ("title: check reads the queue as HEAD has it, not an uncommitted edit", unseen),
+    ("title: a long title already there blocks no move, edit of another item, decide without FILE or finish, and edit repairs it",
+      m1 == 0 && m2 == 0 && m3 == 0 && r1 == 0 && r2 == 0 && after == 0),
+    ("title: check reports an ORDER line that differs from its item file",
+      differs == 1 && differsOut == "issues/aaaaaa.md's title is not its title in issues/ORDER\n")]
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["hold-queue", dir] =>
@@ -528,7 +616,7 @@ def main (args : List String) : IO UInt32 := do
     -- 4 s on the owner's M1 (measured 2026-11-15).
     Posix.alarm 300 -- delay: test deadline: the whole suite
     let results := formatChecks ++ (← ownQueue) ++ (← changes) ++ (← moves) ++ (← failures)
-      ++ (← twoWriters) ++ (← killedHolder) ++ (← intents) ++ (← decides) ++ (← decideRollback)
+      ++ (← twoWriters) ++ (← killedHolder) ++ (← intents) ++ (← decides) ++ (← decideRollback) ++ (← titles)
     let mut failed := 0
     for (name, ok) in results do
       IO.println s!"{if ok then "ok  " else "FAIL"} {name}"

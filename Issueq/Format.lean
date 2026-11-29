@@ -1,6 +1,7 @@
 /-! The queue's format, purely: `issues/ORDER` (`parse`, `render`), the
 check of it against the item files `issues/ID.md` (`check`), an item's
-title (`titleOf`) and the ids (`isIssueId`, `idFrom`). It imports no other
+title (`titleOf`, and what a written one must be, `checkedTitle`) and the
+ids (`isIssueId`, `idFrom`). It imports no other
 module, so a reader of the queue can take the format alone; reading and
 changing the files under the lock is `Issueq.lean`'s.
 
@@ -118,6 +119,35 @@ def check (o : Order) (files : List (String × String)) : List String := Id.run 
 def titleOf (text : String) : Option String :=
   let t := ((text.splitOn "\n").headD "").trimAscii.toString
   if t.isEmpty then none else some t
+
+/-- The most code points an item's title may have. -/
+def titleLimit : Nat := 100
+
+/-- How to repair a title over the limit. -/
+def titleRepair : String :=
+  "write a short name on the first line and move the whole old first line, unchanged, into the body (after an empty line)"
+
+/-- The title of an item's text that is to be written: `titleOf`'s, refused
+when it is empty or over `titleLimit` code points, with how to repair it;
+never truncated. A long first line with nothing but white space after it has
+no title of its own. -/
+def checkedTitle (text : String) : Except String String :=
+  match titleOf text with
+  | none => .error "the item's first line, its title, is empty"
+  | some t =>
+    if t.length ≤ titleLimit then .ok t
+    else if (text.splitOn "\n").drop 1 |>.all (·.trimAscii.isEmpty) then
+      .error s!"title missing: the text has no separate title (its only line has {t.length} code points, over {titleLimit}): {titleRepair}"
+    else .error s!"the title has {t.length} code points, over {titleLimit}: {titleRepair}"
+
+/-- What `checkedTitle` refuses in the item files `files` (each id with its
+file's whole text), each named by its file. `check` does not report it: a
+queue holding such a title is still changed, and repaired. -/
+def checkTitles (files : List (String × String)) : List String :=
+  files.filterMap fun (id, text) =>
+    match checkedTitle text with
+    | .ok _ => none
+    | .error why => some s!"issues/{id}.md: {why}"
 
 /-- `id` taken from six random bytes, one character of the queue's alphabet
 from each. -/

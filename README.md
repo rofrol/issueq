@@ -12,6 +12,7 @@ issueq edit ID [--wait] [-F MSG] FILE|-
 issueq finish ID [--proposals DIR] [--wait] [-F MSG]
 issueq decide ID --by WHO [--round R] [--question Q] --choice N|TEXT --to next|proposed|needs|drop [--top] [--not-chosen TEXT] [--refs-ok] [--wait] [-F MSG] [FILE]
 issueq where ID
+issueq check
 issueq status ID
 issueq apply
 ```
@@ -23,9 +24,28 @@ the commit, `move` the commit or `ID is already there`, `edit` the commit,
 file whose text becomes the commit message's body. On failure it says why on
 stderr after `issueq: ` and exits 1.
 
-A command exits 0 only when its change was made and printed (a `move` to
-where the item already is changes nothing and says so), 1 when it failed or
-was rejected, 2 when it is still pending (below).
+A command that changes the queue exits 0 only when its change was made and
+printed (a `move` to where the item already is changes nothing and says so),
+1 when it failed or was rejected, 2 when it is still pending (below).
+`check` changes nothing ("Titles" says its exit status).
+
+## Titles
+
+An item's title, its file's first line, has at most 100 code points. `add`,
+`edit`, each proposal of a `finish` (one refused proposal refuses the whole
+finish) and a `decide` with a `FILE` reject a longer one before anything is
+written in `issues/`, saying to write a short name on the first line and to
+move the whole old first line, unchanged, into the body; a long first line
+with nothing after it is refused as `title missing: the text has no separate
+title`. Nothing is truncated.
+
+An item that already has a longer title blocks nothing: it is moved,
+finished, answered by a `decide` without a `FILE` and repaired by an `edit`,
+and every other item changes as before. `issueq check` finds it: it reads the
+queue as `HEAD` has it, without the lock, prints one line per problem (an
+ORDER that does not parse, an ORDER line that differs from its item file, a
+missing or unlisted file, a refused title) and exits 1 when there is one, 0
+and nothing printed otherwise.
 
 ## Answering a question: `decide`
 
@@ -98,8 +118,8 @@ hooks; changing any of them is a coordinated change of every one of those.
   empty line and its `ID TITLE` lines, an empty line between sections; the
   sections are `Next, in order`, `Proposed` and `Needs a decision`. An id is
   six characters of a-z and 2-7. An item's file `issues/ID.md` starts with
-  its title, which ORDER repeats. `Issueq/Format.lean` (pure) parses,
-  renders and checks it.
+  its title, at most 100 code points (above, "Titles"), which ORDER repeats.
+  `Issueq/Format.lean` (pure) parses, renders and checks it.
 - **Lock.** Every change holds an exclusive `flock` of `rr2-queue.lock` in
   the repository's git common dir, shared by its main checkout and all its
   worktrees. The name is rr2's, kept so that rr2 and issueq exclude each
@@ -137,10 +157,10 @@ run's worktree and its refs, never `main` (rr2's `Rr2/Integrate.lean`,
 
 | Module | What it holds |
 | --- | --- |
-| `Issueq/Format.lean` | the format, purely: `parse`, `render`, `check`, `insert`, `remove`, `locate`, `titleOf`, ids; an item's text (`splitParts`, `lintItem`, `decidedLine`, `resolveChoice`) |
+| `Issueq/Format.lean` | the format, purely: `parse`, `render`, `check`, `insert`, `remove`, `locate`, `titleOf`, `checkedTitle`, `checkTitles`, ids; an item's text (`splitParts`, `lintItem`, `decidedLine`, `resolveChoice`) |
 | `Issueq/Git.lean` | git as the queue runs it (`gitAs`, `gitOk`, `mainCheckout`) and the lock (`withLock`, `tryWithLock`, `Locked`) |
 | `Issueq/Intent.lean` | the durable intents and outcomes, and the claim of a new id |
-| `Issueq.lean` | the changes (`addIn`, `moveIn`, `editIn`, `finishIn`, `decideIn`: each under a `Locked`, giving a rejection as `Except.error`), their application (`applyPending`, `handoff`) and the command line (`cli`) |
+| `Issueq.lean` | the changes (`addIn`, `moveIn`, `editIn`, `finishIn`, `decideIn`: each under a `Locked`, giving a rejection as `Except.error`), their application (`applyPending`, `handoff`), the check of the committed queue (`checkQueue`) and the command line (`cli`) |
 
 Consumers pin it by commit; each pinned commit carries a tag `pin/<sha12>`.
 

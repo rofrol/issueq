@@ -1,5 +1,13 @@
 # Decisions
 
+## Item titles (2026-11-29)
+
+The owner set the limit of an item's title at 100 code points (not 150) and
+approved the item that enforces it. Existing longer titles are shortened by
+agents through each repository's own queue commands, the whole old first line
+moved unchanged into the body. The design:
+`docs/decisions/0002-title-limit.md`.
+
 ## The repository (2026-11-15)
 
 The owner approved taking rr2's queue (format and locked mutation) into a

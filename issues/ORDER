@@ -1,6 +1,5 @@
 ## Next, in order
 
-cka7bd issueq accepts an item title of any length, so whole paragraphs became titles
 ntp73b Licence: Apache License 2.0, as Lean itself
 
 ## Proposed
@@ -12,5 +11,10 @@ tqpc32 issueq: a test that a git started under the lock keeps it after its paren
 43xjee issueq: say "main worktree" instead of rr2's "checkout to integrate into" in mainCheckout's errors
 orref7 issues/ORDER lists ids only; an item's title lives only in its file
 4sgsxb issueq: a `move` to where the item already is exits 0 with no commit, against the rule that exit 0 means a commit exists
+cujtfg issueq: the README's exit-status rule is wrong for `apply`
+uihsmj Consumers do not enforce the title limit until each adopts it
+xn6u7u issueq: a `decide` FILE title with surrounding spaces leaves an intent that blocks the queue
+jmy6dy issueq: should a written item need an empty line after its title?
+u4dpnn Shorten the three titles in issueq's own queue that are over 100 code points
 
 ## Needs a decision

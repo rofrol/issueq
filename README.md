@@ -167,3 +167,7 @@ Consumers pin it by commit; each pinned commit carries a tag `pin/<sha12>`.
 ## Building
 
 Lean 4 (`lean-toolchain`), macOS (lean-posix). `lake build`, `lake test`.
+
+## Licence
+
+Apache License 2.0.

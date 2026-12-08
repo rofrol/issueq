@@ -1,5 +1,7 @@
 ## Next, in order
 
+aqzq7f Defects confirmed by the 2026-12-07 model audit: a lost answer, an accepted empty decision, ignored options
+
 ## Proposed
 
 pxdzt6 issueq: recover a change cut short by a kill between writing issues/ and committing it
@@ -14,6 +16,5 @@ uihsmj Consumers do not enforce the title limit until each adopts it
 xn6u7u issueq: a `decide` FILE title with surrounding spaces leaves an intent that blocks the queue
 jmy6dy issueq: should a written item need an empty line after its title?
 u4dpnn Shorten the three titles in issueq's own queue that are over 100 code points
-aqzq7f Defects confirmed by the 2026-12-07 model audit: a lost answer, an accepted empty decision, ignored options
 
 ## Needs a decision

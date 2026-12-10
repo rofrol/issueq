@@ -16,5 +16,6 @@ uihsmj Consumers do not enforce the title limit until each adopts it
 xn6u7u issueq: a `decide` FILE title with surrounding spaces leaves an intent that blocks the queue
 jmy6dy issueq: should a written item need an empty line after its title?
 u4dpnn Shorten the three titles in issueq's own queue that are over 100 code points
+skx5yu An unchanged `edit` stays pending for ever and blocks every later change
 
 ## Needs a decision
